@@ -23,7 +23,9 @@ export function configureApiBaseUrl(value: string) {
   if (typeof window !== "undefined") window.dispatchEvent(new Event("daytrader-api-config"));
 }
 
-export async function apiRequest<T>(path: string, init?: RequestInit, timeoutMs = 8000): Promise<T> {
+// 30s default: the free Railway backend sleeps when idle and can take
+// several seconds to wake on the first request; 8s gave up and showed demo.
+export async function apiRequest<T>(path: string, init?: RequestInit, timeoutMs = 30000): Promise<T> {
   const baseUrl = getApiBaseUrl();
   if (!baseUrl) throw new ApiUnavailableError();
 
