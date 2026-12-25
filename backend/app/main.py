@@ -11,8 +11,10 @@ Hard rules enforced here:
   of fake "live" numbers.
 """
 import datetime as _dt
+import io
 import os
 import re
+import tempfile
 from decimal import Decimal
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -123,10 +125,65 @@ def fetch_chart_text(symbol, rng="1d", interval="5m"):
     return trader_entry.yahoo_get(trader_entry.chart_path(symbol, rng, interval))
 
 
+def _enrich_hit(hit, series, now):
+    """Real change % and relative volume from the fetched daily series.
+
+    relative_volume = last complete day's volume / mean volume of the prior
+    20 complete days (None when the series lacks the data)."""
+    bars = trader_scanner.daily_closes(series, now)
+    if len(bars) >= 2 and bars[-2][1]:
+        hit["change_pct"] = round((bars[-1][1] / bars[-2][1] - 1) * 100, 2)
+    vol_by_date = {}
+    for ts, v in zip(series.get("t") or [], series.get("v") or []):
+        if v is not None:
+            vol_by_date[trader_scanner.ts_to_eastern(ts).date()] = float(v)
+    vols = [vol_by_date[d] for d, _c in bars if d in vol_by_date]
+    if len(vols) >= 6:
+        prior = vols[-21:-1]
+        avg = sum(prior) / len(prior)
+        if avg > 0:
+            hit["relative_volume"] = round(vols[-1] / avg, 2)
+            hit["avg_volume_20d"] = int(avg)
+    return hit
+
+
+def scanner_score(hit):
+    """0-100 setup score from real signals only (documented formula):
+    40 base for a setup match +10 per extra setup (cap +20); RSI band up to
+    +20 (55-70 best); relative volume up to +15 (>=2x best); day change up
+    to +10 (>=+3% best). Missing signals score 0 for that part."""
+    score = 40 + min(20, 10 * max(0, len(hit.get("setups") or []) - 1))
+    rsi = hit.get("rsi")
+    if rsi is not None:
+        score += 20 if 55 <= rsi <= 70 else 12 if 45 <= rsi <= 80 else 10 if rsi < 30 else 8
+    rvol = hit.get("relative_volume")
+    if rvol is not None:
+        score += 15 if rvol >= 2 else 12 if rvol >= 1.5 else 8 if rvol >= 1 else 4 if rvol >= 0.7 else 0
+    chg = hit.get("change_pct")
+    if chg is not None:
+        score += 10 if chg >= 3 else 7 if chg >= 1 else 4 if chg >= 0 else 2 if chg >= -1 else 0
+    return max(0, min(100, int(round(score))))
+
+
 def run_scanner(symbols, min_price=5.0, min_volume=0):
     data, _failed = trader_scanner.fetch_spark(symbols, "3mo", "1d", 0)
     now = _dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None)
     hits, counts, last_date = trader_scanner.scan_daily(data, symbols, now, min_price, min_volume)
+    for hit in hits:
+        series = data.get(hit["symbol"])
+        if series:
+            _enrich_hit(hit, series, now)
+        if hit.get("relative_volume") is None:
+            # Spark feed carries no volume series; fetch the hit's chart (hits only).
+            try:
+                chart = trader_scanner.parse_chart(
+                    trader_scanner.yahoo_get(trader_scanner.chart_path(hit["symbol"], "3mo", "1d")),
+                    hit["symbol"])
+                _enrich_hit(hit, chart, now)
+            except Exception:
+                pass
+        hit["score"] = scanner_score(hit)
+    hits.sort(key=lambda h: (-h["score"], h["symbol"]))
     return hits, counts, last_date
 
 
@@ -189,6 +246,71 @@ def run_congressional(member="", limit=25):
     return out
 
 
+_ptr_cache = {}
+
+
+def _pdf_text(pdf_bytes):
+    """Text from PTR PDF bytes: pypdf (layout mode) first, pdftotext fallback."""
+    try:
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        pages = []
+        for page in reader.pages:
+            try:
+                pages.append(page.extract_text(extraction_mode="layout") or "")
+            except Exception:
+                pages.append(page.extract_text() or "")
+        text = "\n".join(pages)
+        if text.strip():
+            return text
+    except Exception:
+        pass
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as fh:
+            fh.write(pdf_bytes)
+            path = fh.name
+        try:
+            return trader_pelosi.pdf_to_text(path)
+        finally:
+            os.unlink(path)
+    except Exception:
+        return None
+
+
+def parse_filing(filing):
+    """Parsed trade rows for one PTR filing dict; [] on any failure (cached)."""
+    doc_id = str(filing.get("doc_id") or "")
+    if doc_id in _ptr_cache:
+        return _ptr_cache[doc_id]
+    rows = []
+    try:
+        text = _pdf_text(trader_pelosi.download(filing["filing_url"], timeout=30))
+        if text:
+            rows = trader_pelosi.parse_ptr_text(text, filed=filing.get("filed"))["rows"]
+    except Exception:
+        rows = []
+    _ptr_cache[doc_id] = rows
+    return rows
+
+
+def run_congressional_trades(member="", limit=25, parse_limit=10):
+    """(trade_rows, filings, parsed_filings). Parses up to parse_limit newest
+    PTR PDFs into real trade rows; filings list remains as fallback."""
+    filings = run_congressional(member, limit)
+    trades, parsed = [], 0
+    for filing in filings[:parse_limit]:
+        rows = parse_filing(filing)
+        if rows:
+            parsed += 1
+        for r in rows:
+            trades.append({**r, "member": filing.get("name"), "district": filing.get("district"),
+                           "doc_id": filing.get("doc_id"), "filed": filing.get("filed"),
+                           "filing_url": filing["filing_url"]})
+    trades = [t for t in trades if (t.get("date") or "") <= _dt.date.today().isoformat()]
+    trades.sort(key=lambda r: (r.get("date") or "", r.get("filed") or ""), reverse=True)
+    return trades[:200], filings, parsed
+
+
 # ------------------------------------------------------------------- health
 @app.get("/health")
 @app.get("/api/health")
@@ -220,9 +342,9 @@ def scanner_rows(hits):
         setup = SETUP_LABELS.get((h.get("setups") or ["orb"])[0], "Opening-range breakout")
         rows.append({
             "symbol": h["symbol"], "company": h["symbol"], "price": h["price"],
-            "changePercent": 0.0, "orHigh": h["price"], "orLow": h["price"],
-            "volume": h.get("volume") or 0, "relativeVolume": 0.0,
-            "setup": setup, "score": 0, "universes": ["US stocks"],
+            "changePercent": h.get("change_pct") or 0.0, "orHigh": h["price"], "orLow": h["price"],
+            "volume": h.get("volume") or 0, "relativeVolume": h.get("relative_volume") or 0.0,
+            "setup": setup, "score": h.get("score") or scanner_score(h), "universes": ["US stocks"],
             "availableAt": "", "rsi": h.get("rsi"), "setups": h.get("setups"),
             "closeDate": h.get("close_date"), "status": "Daily setup match",
             "marketCap": 0,
@@ -834,26 +956,54 @@ def fundamentals_ui(symbols: str = "NVDA,AAPL,MSFT", quarters: int = 4):
 
 
 # ------------------------------------------------------------ congressional
+_SIDE = {"P": "Buy", "S": "Sell", "S (partial)": "Sell", "E": "Exchange"}
+
+
 @app.get("/api/congressional/disclosures")
 def congressional(q: str = "", member: str = "", limit: int = Query(25, ge=1, le=100)):
-    rows = run_congressional(member or q, limit)
+    trades, filings, parsed = run_congressional_trades(member or q, limit)
+    if trades:
+        return envelope([{"memberName": t["member"], "symbol": t.get("ticker") or "",
+                          "asset": t.get("asset"), "transactionType": t.get("type_name"),
+                          "side": _SIDE.get(t.get("type"), t.get("type_name")),
+                          "amountRange": t.get("amount"), "amountLow": t.get("amount_low"),
+                          "amountHigh": t.get("amount_high"),
+                          "transactionDate": t.get("date"), "filedAt": t.get("filed"),
+                          "sourceUrl": t["filing_url"], "docId": t.get("doc_id"),
+                          "district": t.get("district"), "owner": t.get("owner_name")}
+                         for t in trades],
+                        parsed_filings=parsed,
+                        note="Trade rows parsed from House Clerk PTR PDFs. Amounts are "
+                             "ranges; disclosures lag trades by up to 45 days.")
     return envelope([{"memberName": r.get("name"), "symbol": "", "transactionType": "PTR filing",
                       "amountRange": "", "transactionDate": "", "filedAt": r.get("filed"),
                       "sourceUrl": r["filing_url"], "docId": r.get("doc_id"),
-                      "district": r.get("district")} for r in rows],
-                    note="House Clerk PTR index rows; open the filing PDF for trade rows. "
-                         "Disclosures lag trades by up to 45 days.")
+                      "district": r.get("district")} for r in filings],
+                    parsed_filings=0,
+                    note="PTR PDFs could not be parsed; filing index rows only. "
+                         "Open the filing PDF for trade rows.")
 
 
 @app.get("/api/congressional/ui")
 def congressional_ui(member: str = "", limit: int = 25):
-    rows = run_congressional(member, limit)
+    trades, filings, parsed = run_congressional_trades(member, limit)
+    if trades:
+        return envelope([{"id": f"{t.get('doc_id')}-{i}", "member": t["member"] or "",
+                          "ticker": t.get("ticker") or "—",
+                          "side": _SIDE.get(t.get("type"), "Buy"),
+                          "amount": t.get("amount") or "",
+                          "transactionDate": t.get("date") or "",
+                          "disclosureDate": t.get("filed") or "",
+                          "filing": t["filing_url"]} for i, t in enumerate(trades)],
+                        parsed_filings=parsed,
+                        note="Trade rows parsed from House Clerk PTR PDFs; amounts are ranges.")
     return envelope([{"id": str(r.get("doc_id")), "member": r.get("name") or "",
                       "ticker": "", "side": "Buy", "amount": "See filing PDF",
                       "transactionDate": r.get("filed") or "",
                       "disclosureDate": r.get("filed") or "",
-                      "filing": r["filing_url"]} for r in rows],
-                    note="PTR filing index only; trade rows are inside each PDF.")
+                      "filing": r["filing_url"]} for r in filings],
+                    parsed_filings=0,
+                    note="PTR PDFs could not be parsed; filing index only.")
 
 
 # ---------------------------------------------------------------- watchlist

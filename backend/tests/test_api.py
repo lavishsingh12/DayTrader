@@ -30,6 +30,10 @@ def mock_live(monkeypatch):
     monkeypatch.setattr(main, "run_congressional", lambda member="", limit=25: (
         [{"name": "Jane Doe", "doc_id": "20000001", "filed": "2026-12-20",
           "district": "CA12", "filing_url": "https://example.com/ptr.pdf"}]))
+    monkeypatch.setattr(main, "parse_filing", lambda filing: [
+        {"ticker": "NVDA", "asset": "NVIDIA Corporation", "type": "P",
+         "type_name": "purchase", "date": "2026-12-10", "amount": "$1,001 - $15,000",
+         "amount_low": 1001, "amount_high": 15000, "owner_name": "self"}])
     yield
 
 
@@ -161,8 +165,30 @@ def test_fundamentals_mocked(monkeypatch):
 
 def test_congressional():
     r = client.get("/api/congressional/disclosures")
-    assert r.json()["data"][0]["memberName"] == "Jane Doe"
-    assert client.get("/api/congressional/ui").status_code == 200
+    row = r.json()["data"][0]
+    assert row["memberName"] == "Jane Doe" and row["symbol"] == "NVDA"
+    assert row["side"] == "Buy" and row["amountRange"] == "$1,001 - $15,000"
+    assert row["transactionDate"] == "2026-12-10"
+    ui = client.get("/api/congressional/ui").json()["data"][0]
+    assert ui["ticker"] == "NVDA" and ui["side"] == "Buy"
+
+
+def test_congressional_parse_failure_falls_back(monkeypatch):
+    monkeypatch.setattr(main, "parse_filing", lambda filing: [])
+    r = client.get("/api/congressional/ui")
+    assert r.json()["data"][0]["amount"] == "See filing PDF"
+    assert r.json()["parsed_filings"] == 0
+
+
+def test_scanner_score_and_rvol():
+    hit = {"symbol": "NVDA", "setups": ["breakout_20d", "bull_flag"], "price": 118.42,
+           "close_date": "2026-12-24", "rsi": 61.0, "volume": 2000000,
+           "relative_volume": 2.1, "change_pct": 3.5}
+    hit["score"] = main.scanner_score(hit)
+    assert hit["score"] == 95  # 40+10 setups, +20 RSI, +15 RVOL, +10 change
+    row = main.scanner_rows([hit])[0]
+    assert row["score"] == 95 and row["relativeVolume"] == 2.1
+    assert row["changePercent"] == 3.5
 
 
 def test_watchlist_crud():

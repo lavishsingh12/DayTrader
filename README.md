@@ -61,9 +61,14 @@ No other keys are needed. There is deliberately no broker key support.
 | trader-analyst | Fundamentals | SEC EDGAR XBRL company facts + submissions | `SEC_USER_AGENT` required |
 | trader-pelosi | Congressional trades | House Clerk PTR index ZIP + filing PDFs | none |
 
-Congressional rows are the PTR filing index (member, filing date, PDF link);
-individual trade rows live inside each PDF. Disclosures lag trades by up to
-45 days — this is public filings read quickly, not early information.
+Congressional trade rows are parsed from the PTR PDFs themselves (member,
+ticker, buy/sell, amount range, transaction and disclosure dates; pypdf with
+pdftotext fallback). If a PDF cannot be parsed, the filing index row with its
+PDF link is returned instead. Disclosures lag trades by up to 45 days — this
+is public filings read quickly, not early information. Scanner score (0-100)
+and relative volume are computed from the fetched daily series: relative
+volume is the last complete day's volume over the prior 20-day average; the
+score formula is documented in `backend/app/main.py` (`scanner_score`).
 
 ## Tests
 
