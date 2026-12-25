@@ -13,7 +13,8 @@ export default defineConfig({
   // Node server preset so `bun run preview` can serve the production build
   // locally (the default Cloudflare preset output cannot run under Node,
   // which broke vite preview with a missing dist/server/server.js).
-  nitro: { preset: "node-server" },
+  // On Vercel (VERCEL=1 during build) use the Vercel preset instead.
+  nitro: { preset: process.env.VERCEL ? "vercel" : "node-server" },
   tanstackStart: {
     // Redirect TanStack Start's bundled server entry to src/server.ts (our SSR error wrapper).
     // nitro/vite builds from this
