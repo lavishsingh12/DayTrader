@@ -7,6 +7,30 @@ history, Settings) backed by a Python FastAPI service that runs the real logic
 from [jakeschincariol/day-trader-skill](https://github.com/jakeschincariol/day-trader-skill)
 (MIT; skill modules copied unmodified into `backend/app/skills/`).
 
+## Markets: US / India switch
+
+The top bar (and Settings) has a **US / India** market switch; the choice is
+persisted in the browser and sent to the backend as `market=us|in` (default
+US). India mode uses NSE symbols on Yahoo Finance (`RELIANCE.NS`, `M&M.NS`,
+`BAJAJ-AUTO.NS`), INR (₹) formatting, IST session hours (09:15–15:30,
+Mon–Fri) and a Nifty 50 scanner universe. Watchlist, paper portfolio and
+alerts are stored per market.
+
+India coverage: scanner, entry, exit, Time Machine, alerts, news (Yahoo
+headline RSS, region=IN), overview (Nifty 50 / Bank Nifty / Sensex / Nifty
+IT), watchlist, portfolio, risk, position sizing and the paper order ticket
+all work with real NSE data. Two honest limits:
+
+- **Fundamentals** are US-only for now (source is SEC EDGAR; no reliable
+  free keyless Indian filings source is wired in). India mode returns a
+  structured "not available for the Indian market yet" response and the UI
+  shows labelled demo data — Indian fundamentals are never faked.
+- **Congressional trades** are a US-only feature (US House disclosures);
+  the page says so in India mode.
+
+NSE/BSE holidays are not modelled (weekdays are treated as trading days);
+on a holiday the most recent session's bars are shown with their date.
+
 **Paper only, always.** The order ticket is a plain-language paper preview.
 No order is ever sent anywhere, and broker (Alpaca) keys are never read or
 used. Nothing here is a recommendation; day trading loses most people money.
@@ -49,7 +73,7 @@ No other keys are needed. There is deliberately no broker key support.
 
 | Skill | Page | Source | Keys |
 | --- | --- | --- | --- |
-| trader-scanner | Market scanner | Yahoo Finance daily closes (spark); Nasdaq Trader symbol directory in the original CLI universe builder | none |
+| trader-scanner | Market scanner | Yahoo Finance daily closes (spark); India: Nifty 50 NSE symbols | none |
 | trader-news | News & events | Yahoo Finance headline RSS + chart; SEC EDGAR 8-K Atom feed | `SEC_USER_AGENT` for filings |
 | trader-entry | Entry analysis | Yahoo Finance 1m/5m chart bars | none |
 | trader-exit | Exit planning | Pure calculation (opening-range/custom/%/ATR stops); Yahoo bars only for ATR | none |

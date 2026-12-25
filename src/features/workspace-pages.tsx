@@ -54,6 +54,7 @@ import {
   type SettingsFieldErrors,
 } from "@/services/workspace-demo";
 import type { DataEnvelope } from "@/types/daytrader";
+import { formatMoney, currencySymbol, currencyCode, getMarket } from "@/services/market";
 
 export const portfolioDemoQuery = queryOptions({
   queryKey: ["workspace-portfolio-demo"],
@@ -73,8 +74,7 @@ export const settingsDemoQuery = queryOptions({
   staleTime: Infinity,
 });
 
-const usd = (n: number) =>
-  n.toLocaleString("en-US", { style: "currency", currency: "USD" });
+const usd = (n: number) => formatMoney(n);
 
 const signedUsd = (n: number) => `${n > 0 ? "+" : n < 0 ? "−" : ""}${usd(Math.abs(n))}`;
 
@@ -82,7 +82,7 @@ const signedPct = (n: number) => `${n > 0 ? "+" : n < 0 ? "−" : ""}${Math.abs(
 
 const formatEt = (iso: string) =>
   new Date(iso).toLocaleString("en-US", {
-    timeZone: "America/New_York",
+    timeZone: getMarket() === "in" ? "Asia/Kolkata" : "America/New_York",
     month: "short",
     day: "numeric",
     year: "numeric",
@@ -397,7 +397,7 @@ function PortfolioBody({
                     <th scope="col">Avg price</th>
                     <th scope="col">Current price</th>
                     <th scope="col">Market value</th>
-                    <th scope="col">P&amp;L ($)</th>
+                    <th scope="col">P&amp;L ({currencySymbol()})</th>
                     <th scope="col">P&amp;L (%)</th>
                   </tr>
                 </thead>
@@ -604,7 +604,7 @@ function HistoryBody({
                 <tr>
                   <th scope="col">Symbol</th>
                   <th scope="col">Type</th>
-                  <th scope="col">Date (ET)</th>
+                  <th scope="col">Date ({getMarket() === "in" ? "IST" : "ET"})</th>
                   <th scope="col">Verdict / result</th>
                   <th scope="col">Details</th>
                 </tr>
@@ -829,7 +829,7 @@ function SettingsBody({
 
           <div className="ws-settings-fields-row">
             <div className="dt-field">
-              <label htmlFor="settings-account-size">Account size (USD)</label>
+              <label htmlFor="settings-account-size">Account size ({currencyCode()})</label>
               <Input
                 id="settings-account-size"
                 className="dt-input"
@@ -844,7 +844,7 @@ function SettingsBody({
             </div>
 
             <div className="dt-field">
-              <label htmlFor="settings-max-loss">Max loss per trade (USD)</label>
+              <label htmlFor="settings-max-loss">Max loss per trade ({currencyCode()})</label>
               <Input
                 id="settings-max-loss"
                 className="dt-input"
@@ -859,7 +859,7 @@ function SettingsBody({
             </div>
 
             <div className="dt-field">
-              <label htmlFor="settings-daily-limit">Daily loss limit (USD)</label>
+              <label htmlFor="settings-daily-limit">Daily loss limit ({currencyCode()})</label>
               <Input
                 id="settings-daily-limit"
                 className="dt-input"
@@ -872,6 +872,23 @@ function SettingsBody({
               />
               <FieldError id="settings-daily-limit-error" message={errors.dailyLossLimit} />
             </div>
+          </div>
+
+          <div className="dt-field">
+            <label htmlFor="settings-market">Market</label>
+            <Select
+              value={draft.market ?? getMarket()}
+              onValueChange={(value) => update("market", value)}
+            >
+              <SelectTrigger id="settings-market" className="dt-select">
+                <SelectValue>{(draft.market ?? getMarket()) === "in" ? "India (NSE · INR · IST)" : "US (NYSE/Nasdaq · USD · ET)"}</SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="us">US (NYSE/Nasdaq · USD · ET)</SelectItem>
+                <SelectItem value="in">India (NSE · INR · IST)</SelectItem>
+              </SelectContent>
+            </Select>
+            <small>Switches scanner universe, symbols, currency and session times. Fundamentals and congressional trades stay US-only.</small>
           </div>
 
           <div className="dt-field">

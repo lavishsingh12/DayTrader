@@ -1,10 +1,11 @@
 import { demoWatchlist } from './demo-data';
 import { traderScannerRows, demoAsOf } from './demo-trader';
 import type { DataEnvelope, WatchlistStock } from '@/types/daytrader';
+import { isValidSymbol } from './market';
 export const envelope = <T,>(data: T): DataEnvelope<T> => ({ data, source: 'demo', updatedAt: demoAsOf });
 export type DemoWatchStock = Omit<WatchlistStock, 'price' | 'changePercent'> & { price: number | null; changePercent: number | null; notes: string };
 export const watchSamples = (): DemoWatchStock[] => demoWatchlist.map(s => ({ ...s, notes: s.symbol === 'NVDA' ? 'Watch volume confirmation; demo note.' : '' }));
-export function validateSymbol(symbol: string) { return /^[A-Z]{1,5}([.-][A-Z]{1,2})?$/.test(symbol); }
+export function validateSymbol(symbol: string) { return isValidSymbol(symbol); }
 export function addWatchSymbol(rows: DemoWatchStock[], symbol: string): DemoWatchStock {
   if (!validateSymbol(symbol)) throw new Error('Enter a valid ticker, for example NVDA or BRK.B.');
   if (rows.some(r => r.symbol === symbol)) throw new Error(`${symbol} is already on your watchlist.`);

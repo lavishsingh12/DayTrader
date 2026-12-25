@@ -6,8 +6,9 @@ import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from '@
 import { analysisService } from '@/services/analysis.service';
 import { sizeDefaults, riskDefaults, validateReplay, validateSize, validateRisk, validateTicket, type ReplayInput, type SizeInput, type RiskInput, type TicketInput } from '@/services/paper-analysis';
 import { setupTypes } from '@/types/trader';
+import { formatMoney, currencySymbol, defaultSymbol, getMarket } from '@/services/market';
 import type { DataEnvelope } from '@/types/daytrader';
-const usd = (n: number) => n.toLocaleString('en-US', { style:'currency', currency:'USD' });
+const usd = (n: number) => formatMoney(n);
 function useDemo<I, R>(initial: I, service: (input:I) => Promise<DataEnvelope<R>>) {
   const [input,setInput] = useState(initial);
   const [result,setResult] = useState<DataEnvelope<R> | null>(null);
@@ -31,7 +32,7 @@ function Outcome({ pending,failed,retry,empty,children }: { pending:boolean; fai
   return children ? <div className="paper-results">{children}</div> : <div className="dt-empty-state"><h3>{empty}</h3><p>Use valid inputs to generate a temporary, labelled demo result.</p></div>;
 }
 export function TimeMachinePage() {
-  const m = useDemo<ReplayInput, Awaited<ReturnType<typeof analysisService.loadReplay>>['data']>({symbol:'NVDA',setup:setupTypes[0] ?? 'Opening-range breakout'}, analysisService.loadReplay);
+  const m = useDemo<ReplayInput, Awaited<ReturnType<typeof analysisService.loadReplay>>['data']>({symbol:defaultSymbol(),setup:setupTypes[0] ?? 'Opening-range breakout'}, analysisService.loadReplay);
   const r=m.result?.data;
   return <Frame title="Time Machine" description="Explore a fixed fictional replay sample and its outcome distribution — never a prediction."><div className="dt-workspace-layout"><Panel title="Replay inputs"><Form pending={m.pending} errors={validateReplay(m.input)} action="Run demo replay" onSubmit={m.run}><Field label="Symbol" type="text" value={m.input.symbol} onChange={v=>m.change({...m.input,symbol:v.toUpperCase()})}/><div className="dt-field"><label htmlFor="replay-setup">Setup</label><Select value={m.input.setup} onValueChange={setup=>m.change({...m.input,setup})}><SelectTrigger id="replay-setup" className="dt-select"><SelectValue>{m.input.setup}</SelectValue></SelectTrigger><SelectContent>{setupTypes.map(s=><SelectItem value={s} key={s}>{s}</SelectItem>)}</SelectContent></Select></div><Field label="Simulation count" value="10000" readOnly/><small>10,000 fixed illustrative outcomes. NVDA and AAPL have fictional coverage; the same sample is reused for every setup. No historical feed or simulation engine is connected.</small></Form></Panel><Panel title="Replay results"><Outcome pending={m.pending} failed={m.failed} retry={m.run} empty={m.result ? 'No fictional coverage for this symbol' : 'No replay results'}>{r && <><Metrics values={[["Simulations",r.simulations.toLocaleString('en-US')],["Target-first",`${r.targetFirst}%`],["Stop-first",`${r.stopFirst}%`],["Still-open",`${r.stillOpen}%`]]}/><h3>Distribution chart · fictional outcomes</h3><ul className="paper-distribution">{[['Target-first',r.targetFirst],['Stop-first',r.stopFirst],['Still-open',r.stillOpen]].map(([label,pct])=><li key={label}><span>{label} · {pct}% · {Number(pct)*100} outcomes</span><div className="paper-bar-track"><div className="paper-bar" style={{width:`${pct}%`}}/></div></li>)}</ul><h3>Historical sample · fictional</h3><Metrics values={[["Fires",String(r.fires)],["Hits",String(r.hits)],["Misses",String(r.misses)],["Unresolved",String(r.open)]]}/><p>Made-up sample of 50 fires: hits + misses + unresolved = fires. No real dates or historical coverage are implied.</p><h3>Verdict</h3><p>{r.verdict}</p><p className="paper-note">Simulation, not prediction. These fixed demo percentages do not estimate future returns or your chance of success.</p></>}</Outcome></Panel></div></Frame>;
 }

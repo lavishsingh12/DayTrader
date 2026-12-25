@@ -1,4 +1,5 @@
 import { setupTypes } from "@/types/trader";
+import { getMarket, isValidSymbol } from "./market";
 import { barIntervals, stopMethods, type EntryInputs, type ExitInputs, type EntryDemo, type ExitDemo, type WatchStatus } from "@/types/trader-analysis";
 
 // Fixed fictional long-side scenarios, never live candles or recommendations.
@@ -7,7 +8,7 @@ const prices: Record<string, number[]> = { NVDA: [116.8, 117.4, 118.2, 117.9, 11
 const positive = (v: string) => v.trim() !== "" && Number.isFinite(Number(v)) && Number(v) > 0;
 export function validateEntry(f: EntryInputs): string[] {
   const errors: string[] = [];
-  if (!/^[A-Z]{1,5}([.-][A-Z]{1,2})?$/.test(f.symbol.trim().toUpperCase())) errors.push("Symbol must be a valid ticker.");
+  if (!isValidSymbol(f.symbol)) errors.push("Symbol must be a valid ticker.");
   if (!setupTypes.some((s) => s === f.setup)) errors.push("Select a supported setup.");
   if (!positive(f.trigger)) errors.push("Trigger level must be a positive number.");
   if (!barIntervals.some((i) => i === f.interval)) errors.push("Select a supported bar interval.");
@@ -34,7 +35,9 @@ export function validateExit(f: ExitInputs): string[] {
   if (!positive(f.targetR)) errors.push("Target in R must be a positive number.");
   const stop = f.stopMethod === "Custom" ? Number(f.customStop) : (openingRange.high + openingRange.low) / 2;
   if (positive(f.entryPrice) && Number.isFinite(stop) && stop >= Number(f.entryPrice)) errors.push("Stop price must be below entry price for this long-side demo.");
-  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(f.flatBy) || f.flatBy < "09:30" || f.flatBy > "16:00") errors.push("Flat-by time must be between 09:30 and 16:00 ET.");
+  const india = getMarket() === "in";
+  const [open, close, tz] = india ? ["09:15", "15:30", "IST"] : ["09:30", "16:00", "ET"];
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(f.flatBy) || f.flatBy < open || f.flatBy > close) errors.push(`Flat-by time must be between ${open} and ${close} ${tz}.`);
   const risk = Number(f.entryPrice) - stop;
   if (positive(f.entryPrice) && positive(f.targetR) && (!Number.isFinite(risk) || !Number.isFinite(Number(f.entryPrice) + risk * Number(f.targetR)))) errors.push("Values are too large to calculate a finite plan.");
   return errors;

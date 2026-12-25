@@ -2,6 +2,7 @@ import type { DataEnvelope, ScannerFilters, ScannerRow } from "@/types/daytrader
 import { apiRequest, isApiConfigured, postJson, withDemoFallback } from "./api";
 import { demoScannerRows } from "./demo-data";
 import { demoAsOf, traderScannerRows } from "./demo-trader";
+import { getMarket } from "./market";
 import type { TraderScannerRow } from "@/types/trader";
 
 export const scannerService = {
@@ -10,12 +11,12 @@ export const scannerService = {
   },
   load: () =>
     withDemoFallback(
-      () => apiRequest<DataEnvelope<TraderScannerRow[]>>("/api/scanner/ui"),
+      () => apiRequest<DataEnvelope<TraderScannerRow[]>>(`/api/scanner/ui?market=${getMarket()}`),
       () => scannerService.loadDemo()),
   async getResults(filters: ScannerFilters): Promise<DataEnvelope<ScannerRow[]>> {
     if (isApiConfigured()) {
       try {
-        return await apiRequest<DataEnvelope<ScannerRow[]>>(`/api/scanner/results?${new URLSearchParams({ q: filters.query, setup: filters.setup })}`);
+        return await apiRequest<DataEnvelope<ScannerRow[]>>(`/api/scanner/results?${new URLSearchParams({ q: filters.query, setup: filters.setup, market: getMarket() })}`);
       } catch {
         /* labelled demo fallback below */
       }
@@ -37,7 +38,7 @@ export const scannerService = {
   },
   runScan(filters: ScannerFilters) {
     return withDemoFallback(
-      () => postJson<DataEnvelope<ScannerRow[]>>("/api/scanner/run", filters),
+      () => postJson<DataEnvelope<ScannerRow[]>>("/api/scanner/run", { ...filters, market: getMarket() }),
       () => scannerService.getResults(filters));
   },
 };

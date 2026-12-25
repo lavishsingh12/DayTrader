@@ -8,12 +8,13 @@ import { scannerService } from "@/services/scanner.service";
 import { researchService } from "@/services/research.service";
 import { watchlistService } from "@/services/watchlist.service";
 import { demoAsOf } from "@/services/demo-trader";
+import { getMarket, money as moneyFmt, currencyCode, sessionLabel } from "@/services/market";
 import { filterNews, filterScanner, validateNews, validateScanner } from "@/services/trader-filters";
 import { newsTags, setupTypes, universes, type TraderNewsFilters, type TraderNewsItem, type TraderScannerFilters, type TraderScannerRow } from "@/types/trader";
 
 export const scannerDemoQuery = queryOptions({ queryKey: ["trader-scanner-demo"], queryFn: () => scannerService.load(), staleTime: Infinity });
 export const newsDemoQuery = queryOptions({ queryKey: ["trader-news-demo"], queryFn: () => researchService.loadNews(), staleTime: Infinity });
-const money = (v: number) => `$${v.toFixed(2)}`;
+const money = (v: number) => moneyFmt(v);
 const percent = (v: number) => `${v >= 0 ? "+" : ""}${v.toFixed(2)}%`;
 function Panel({ title, note, children }: { title: string; note: string; children: ReactNode }) {
   return <section className="dt-panel"><div className="dt-panel-heading"><div><h2>{title}</h2><p>{note}</p></div></div>{children}</section>;
@@ -46,14 +47,14 @@ export function TraderScannerPage({ filters, onChange, initialRows }: { filters:
     <TextField label="Symbol or company" value={filters.q} onChange={(v) => set("q", v)} invalid={false} />
     <Choice label="Universe" value={filters.universe} options={universes} onChange={(v) => set("universe", v)} />
     <Choice label="Setup type" value={filters.setup} options={["all", ...setupTypes]} onChange={(v) => set("setup", v)} />
-    <TextField label="Min price" value={filters.minPrice} onChange={(v) => set("minPrice", v)} invalid={errors.some((e) => e.startsWith("Min price"))} type="number" hint="USD · blank means no minimum" />
+    <TextField label="Min price" value={filters.minPrice} onChange={(v) => set("minPrice", v)} invalid={errors.some((e) => e.startsWith("Min price"))} type="number" hint={`${currencyCode()} · blank means no minimum`} />
     <TextField label="Min volume" value={filters.minVolume} onChange={(v) => set("minVolume", v)} invalid={errors.some((e) => e.startsWith("Min volume"))} type="number" hint="Shares · whole numbers only" />
     <TextField label="Relative volume" value={filters.relativeVolume} onChange={(v) => set("relativeVolume", v)} invalid={errors.some((e) => e.startsWith("Relative volume"))} type="number" hint="Minimum multiple, for example 1.5×" />
-    <TextField label="Scan time" value={filters.scanTime} onChange={(v) => set("scanTime", v)} invalid={errors.some((e) => e.startsWith("Scan time"))} type="time" hint="09:30–16:00 ET; only setups available by this time are shown. Quotes remain fixed demo values." />
+    <TextField label="Scan time" value={filters.scanTime} onChange={(v) => set("scanTime", v)} invalid={errors.some((e) => e.startsWith("Scan time"))} type="time" hint={`${sessionLabel()}; only setups available by this time are shown.`} />
     <Validation errors={errors} /><Button type="submit" className="dt-button dt-button-primary" disabled={load.isPending || !!errors.length}><RefreshCw size={15} />{load.isPending ? "Running demo scan…" : "Run scan"}</Button>
   </form></Panel><Panel title="Scan results" note={`${rows.length} matching symbols · scores are illustrative, not recommendations`}>
     {load.isPending ? <TraderLoading text="Running demo scan…" /> : load.isError ? <TraderError retry={() => load.mutate()} /> : errors.length ? <Empty title="Correct the scanner filters" description="Valid filters are required to display results." /> : rows.length ? <div className="dt-table-wrap" role="region" aria-label="Scrollable scan results" tabIndex={0}><table className="dt-table"><thead><tr>{["Symbol", "Price", "% change", "OR high", "OR low", "Volume", "Setup", "Score", "Watchlist"].map((h) => <th key={h} scope="col">{h}</th>)}</tr></thead><tbody>{rows.map((r) => <tr key={r.symbol}><td><div className="dt-stock-cell"><span><strong>{r.symbol}</strong><small>{r.company}</small></span></div></td><td>{money(r.price)}</td><td className={`dt-change-text${r.changePercent < 0 ? " negative" : ""}`}>{percent(r.changePercent)}</td><td>{money(r.orHigh)}</td><td>{money(r.orLow)}</td><td>{r.volume.toLocaleString("en-US")}</td><td><span className="dt-setup-label">{r.setup}</span></td><td>{r.score}/100</td><td><Button variant="outline" className="trader-row-button" disabled={added.includes(r.symbol) || add.isPending} aria-label={`Add ${r.symbol} to demo watchlist`} onClick={() => add.mutate(r.symbol)}>{added.includes(r.symbol) ? "Added ✓" : add.isPending && add.variables === r.symbol ? "Adding…" : "Add to watchlist"}</Button></td></tr>)}</tbody></table></div> : <Empty title="No symbols match these filters" description="Widen the price or volume limits, select another setup, or choose a later scan time." />}
-    <div className="dt-panel-bottom">OR = opening range · 09:30–09:45 ET. No orders are placed.</div><p className="trader-feedback" role={add.isError ? "alert" : "status"}>{feedback}</p>
+    <div className="dt-panel-bottom">OR = opening range · {getMarket() === "in" ? "09:15–09:30 IST · Nifty 50 universe" : "09:30–09:45 ET"}. No orders are placed.</div><p className="trader-feedback" role={add.isError ? "alert" : "status"}>{feedback}</p>
   </Panel></div><div className="dt-source-note">Watchlist actions are this-page-only demo previews, not saved watchlist changes.</div></div>;
 }
 

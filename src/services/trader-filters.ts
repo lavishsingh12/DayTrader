@@ -1,4 +1,5 @@
 import { demoAsOf } from "./demo-trader";
+import { getMarket, isValidSymbol } from "./market";
 import { newsTags, setupTypes, universes, type TraderNewsFilters, type TraderNewsItem, type TraderScannerFilters, type TraderScannerRow } from "@/types/trader";
 
 export function validateScanner(f: TraderScannerFilters): string[] {
@@ -9,7 +10,9 @@ export function validateScanner(f: TraderScannerFilters): string[] {
     if (value?.trim() && (!Number.isFinite(Number(value)) || Number(value) < 0)) errors.push(`${label} must be a non-negative number.`);
   }
   if (f.minVolume.trim() && !Number.isInteger(Number(f.minVolume))) errors.push("Min volume must be a whole number.");
-  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(f.scanTime) || f.scanTime < "09:30" || f.scanTime > "16:00") errors.push("Scan time must be between 09:30 and 16:00 ET.");
+  const india = getMarket() === "in";
+  const [open, close, tz] = india ? ["09:15", "15:30", "IST"] : ["09:30", "16:00", "ET"];
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(f.scanTime) || f.scanTime < open || f.scanTime > close) errors.push(`Scan time must be between ${open} and ${close} ${tz}.`);
   return errors;
 }
 export function filterScanner(rows: TraderScannerRow[], f: TraderScannerFilters) {
@@ -20,7 +23,7 @@ export function filterScanner(rows: TraderScannerRow[], f: TraderScannerFilters)
 export function parseTickers(tickers: string) { return tickers.split(/[\s,]+/).filter(Boolean).map((t) => t.toUpperCase()); }
 export function validateNews(f: TraderNewsFilters): string[] {
   const errors: string[] = [];
-  if (parseTickers(f.tickers).some((t) => !/^[A-Z]{1,5}([.-][A-Z]{1,2})?$/.test(t))) errors.push("Use valid ticker symbols separated by commas or spaces (for example NVDA, AAPL).");
+  if (parseTickers(f.tickers).some((t) => !isValidSymbol(t))) errors.push(getMarket() === "in" ? "Use valid NSE ticker symbols separated by commas or spaces (for example RELIANCE, TCS)." : "Use valid ticker symbols separated by commas or spaces (for example NVDA, AAPL).");
   if (!f.hours.trim() || !Number.isFinite(Number(f.hours)) || Number(f.hours) < 1 || Number(f.hours) > 168 || !Number.isInteger(Number(f.hours))) errors.push("Lookback hours must be a whole number from 1 to 168.");
   if (f.tags.some((tag) => !newsTags.some((t) => t === tag))) errors.push("Choose supported news tags.");
   return errors;

@@ -20,6 +20,7 @@ DEFAULT_SETTINGS = {
     "dailyLossLimit": "300",
     "paperMode": True,
     "timezone": "America/New_York",
+    "market": "us",
 }
 DEFAULT_WATCHLIST = ["NVDA", "AAPL", "TSLA", "MSFT", "AMD", "PLTR"]
 
@@ -52,6 +53,11 @@ def init():
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
             """
         )
+        # market column (us/in) added 2026-12-25 for India support; old rows are US
+        for table in ("watchlist", "portfolio", "alerts"):
+            cols = [r[1] for r in c.execute(f"PRAGMA table_info({table})")]
+            if "market" not in cols:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN market TEXT DEFAULT 'us'")
         if c.execute("SELECT COUNT(*) FROM watchlist").fetchone()[0] == 0:
             now = _now()
             c.executemany("INSERT OR IGNORE INTO watchlist(symbol, notes, added_at) VALUES (?,?,?)",
@@ -63,40 +69,44 @@ def _now():
 
 
 # watchlist -----------------------------------------------------------------
-def watchlist():
+def watchlist(market="us"):
     init()
     with _conn() as c:
-        return [dict(r) for r in c.execute("SELECT * FROM watchlist ORDER BY added_at, symbol")]
+        return [dict(r) for r in c.execute(
+            "SELECT * FROM watchlist WHERE market=? ORDER BY added_at, symbol", (market,))]
 
 
-def watchlist_add(symbol, notes=""):
+def watchlist_add(symbol, notes="", market="us"):
     init()
     with _LOCK, _conn() as c:
-        c.execute("INSERT OR REPLACE INTO watchlist(symbol, notes, added_at) VALUES (?,?,?)",
-                  (symbol, notes, _now()))
-    return {"symbol": symbol, "notes": notes}
+        c.execute("INSERT OR REPLACE INTO watchlist(symbol, notes, added_at, market) VALUES (?,?,?,?)",
+                  (symbol, notes, _now(), market))
+    return {"symbol": symbol, "notes": notes, "market": market}
 
 
-def watchlist_remove(symbol):
+def watchlist_remove(symbol, market="us"):
     init()
     with _LOCK, _conn() as c:
-        cur = c.execute("DELETE FROM watchlist WHERE symbol=?", (symbol,))
+        cur = c.execute("DELETE FROM watchlist WHERE symbol=? AND market=?", (symbol, market))
         return cur.rowcount > 0
 
 
 # portfolio (paper / analysis only) -----------------------------------------
-def portfolio():
+def portfolio(market="us"):
     init()
     with _conn() as c:
-        return [dict(r) for r in c.execute("SELECT * FROM portfolio ORDER BY symbol")]
+        return [dict(r) for r in c.execute(
+            "SELECT * FROM portfolio WHERE market=? ORDER BY symbol", (market,))]
 
 
-def portfolio_add(symbol, quantity, avg_price, notes=""):
+def portfolio_add(symbol, quantity, avg_price, notes="", market="us"):
     init()
     pid = "pos-" + uuid.uuid4().hex[:8]
     with _LOCK, _conn() as c:
-        c.execute("INSERT INTO portfolio VALUES (?,?,?,?,?)", (pid, symbol, quantity, avg_price, notes))
-    return {"id": pid, "symbol": symbol, "quantity": quantity, "avg_price": avg_price, "notes": notes}
+        c.execute("INSERT INTO portfolio(id, symbol, quantity, avg_price, notes, market) VALUES (?,?,?,?,?,?)",
+                  (pid, symbol, quantity, avg_price, notes, market))
+    return {"id": pid, "symbol": symbol, "quantity": quantity, "avg_price": avg_price,
+            "notes": notes, "market": market}
 
 
 def portfolio_remove(pid):
@@ -106,20 +116,23 @@ def portfolio_remove(pid):
 
 
 # alerts ---------------------------------------------------------------------
-def alerts():
+def alerts(market="us"):
     init()
     with _conn() as c:
-        rules = [dict(r) for r in c.execute("SELECT * FROM alerts ORDER BY created_at")]
+        rules = [dict(r) for r in c.execute(
+            "SELECT * FROM alerts WHERE market=? ORDER BY created_at", (market,))]
         hist = [dict(r) for r in c.execute("SELECT * FROM alert_history ORDER BY time DESC LIMIT 50")]
     return rules, hist
 
 
-def alert_add(symbol, condition, level, status="Active"):
+def alert_add(symbol, condition, level, status="Active", market="us"):
     init()
     aid = "alert-" + uuid.uuid4().hex[:8]
     with _LOCK, _conn() as c:
-        c.execute("INSERT INTO alerts VALUES (?,?,?,?,?,?)", (aid, symbol, condition, level, status, _now()))
-    return {"id": aid, "symbol": symbol, "condition": condition, "level": level, "status": status}
+        c.execute("INSERT INTO alerts(id, symbol, condition, level, status, created_at, market) "
+                  "VALUES (?,?,?,?,?,?,?)", (aid, symbol, condition, level, status, _now(), market))
+    return {"id": aid, "symbol": symbol, "condition": condition, "level": level,
+            "status": status, "market": market}
 
 
 def alert_update(aid, **fields):
@@ -189,6 +202,8 @@ def settings_save(data):
         if k in data and data[k] is not None:
             merged[k] = data[k]
     merged["paperMode"] = True
+    if merged.get("market") not in ("us", "in"):
+        merged["market"] = "us"
     with _LOCK, _conn() as c:
         c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('ui', ?)", (json.dumps(merged),))
     return merged

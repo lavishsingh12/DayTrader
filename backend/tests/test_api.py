@@ -16,13 +16,13 @@ client = TestClient(main.app)
 
 @pytest.fixture(autouse=True)
 def mock_live(monkeypatch):
-    monkeypatch.setattr(main, "fetch_quotes", lambda syms: (
+    monkeypatch.setattr(main, "fetch_quotes", lambda syms, market="us": (
         {s: {"symbol": s, "price": 100.0, "prev_close": 99.0, "source": "mock"} for s in syms}, []))
-    monkeypatch.setattr(main, "run_scanner", lambda symbols, mp, mv: (
+    monkeypatch.setattr(main, "run_scanner", lambda symbols, mp, mv, market="us": (
         [{"symbol": "NVDA", "setups": ["breakout_20d"], "price": 118.42,
           "close_date": "2026-12-24", "rsi": 61.0, "volume": 1000000}],
         {"fetched": len(symbols), "scanned": len(symbols), "hits": 1}, "2026-12-24"))
-    monkeypatch.setattr(main, "run_news", lambda tickers, hours=48: (
+    monkeypatch.setattr(main, "run_news", lambda tickers, hours=48, market="us": (
         [{"title": "Mock headline", "source": "Mock Wire", "time": "2026-12-24T15:00:00Z",
           "tickers": ["NVDA"], "link": "https://example.com", "kind": "news",
           "tags": ["earnings"]}],
@@ -240,3 +240,97 @@ def test_overview_mocked():
     assert r.status_code == 200 and len(r.json()["data"]["indices"]) == 4
     ui = client.get("/api/overview/ui")
     assert ui.status_code == 200 and "market" in ui.json()["data"]
+
+
+# ------------------------------------------------------------ India market
+def test_india_symbol_validation_and_clock():
+    from app import market as mkt
+    assert mkt.clean_india_symbol("reliance.ns") == "RELIANCE"
+    assert mkt.clean_india_symbol("M&M") == "M&M"
+    assert mkt.clean_india_symbol("BAJAJ-AUTO") == "BAJAJ-AUTO"
+    assert mkt.clean_india_symbol("!!") is None
+    assert len(mkt.NIFTY_50) == 50
+    r = client.get("/api/market/clock?market=in")
+    d = r.json()["data"]
+    assert d["market"] == "in" and d["opens"] == "09:15" and d["closes"] == "15:30"
+    assert client.get("/api/market/clock?market=xx").status_code == 422
+    q = client.get("/api/quote/M%26M?market=in")
+    assert q.status_code == 200 and q.json()["data"]["currency"] == "INR"
+
+
+def test_india_scanner_and_news_mocked():
+    r = client.get("/api/scanner/ui?market=in")
+    assert r.status_code == 200 and r.json()["market"] == "in"
+    assert r.json()["data"][0]["currency"] == "INR"
+    n = client.get("/api/news/ui?market=in")
+    assert n.status_code == 200 and n.json()["market"] == "in"
+    assert "SEC 8-K" in n.json()["note"]
+
+
+def test_india_entry_and_timemachine_logic():
+    import datetime as dt
+    from app import market as mkt
+    # synthetic NSE sessions: 10 days x 75 bars, IST timestamps
+    bars = []
+    base = dt.date(2026, 12, 7)
+    for day_i in range(10):
+        d = base + dt.timedelta(days=day_i)
+        if d.weekday() >= 5:
+            continue
+        open_ist = dt.datetime.combine(d, dt.time(9, 15), tzinfo=mkt.IST)
+        price = 100.0 + day_i
+        for slot in range(75):
+            ts = int((open_ist + dt.timedelta(minutes=5 * slot)).timestamp())
+            c = price + slot * 0.05
+            bars.append({"t": ts, "o": c, "h": c + 0.2, "l": c - 0.2, "c": c, "v": 1000})
+    chart = {"symbol": "RELIANCE.NS", "meta": {}, "bars": bars, "prev_close": 99.0}
+    now_utc = dt.datetime(2026, 12, 25, 6, 0)  # 11:30 IST, no bars that day
+    res = mkt.india_entry(chart, now_utc, "orb", None, 15)
+    assert res["market"] == "in" and res["opening_range"]["high"] > 0
+    assert res["session_note"] and res["_bars"]
+    doc = mkt.india_time_machine(chart, 105.0, 103.0, 109.0, "10:15", 500)
+    assert doc["market"] == "in" and doc["mc"]["replays"] == 500
+    assert doc["history"]["sessions"] >= 5
+
+
+def test_india_fundamentals_and_congressional_honest():
+    r = client.get("/api/fundamentals/ui?market=in")
+    assert r.status_code == 501 and r.json()["detail"]["demo_fallback"] is True
+    assert "not available for the Indian market" in r.json()["detail"]["error"]
+    c = client.get("/api/congressional/ui?market=in")
+    assert c.status_code == 501 and "US-only" in c.json()["detail"]["error"]
+
+
+def test_india_watchlist_portfolio_alerts_ticket():
+    r = client.post("/api/watchlists", json={"symbol": "RELIANCE", "market": "in"})
+    assert r.status_code == 200 and r.json()["currency"] == "INR"
+    in_syms = [x["symbol"] for x in client.get("/api/watchlist/ui?market=in").json()["data"]]
+    us_syms = [x["symbol"] for x in client.get("/api/watchlist/ui").json()["data"]]
+    assert "RELIANCE" in in_syms and "RELIANCE" not in us_syms
+    assert client.delete("/api/watchlists/RELIANCE?market=in").status_code == 200
+    pos = client.post("/api/portfolio/positions",
+                      json={"symbol": "TCS", "shares": 5, "averageEntry": 90, "market": "in"})
+    pid = pos.json()["data"]["id"]
+    snap = client.get("/api/portfolio/ui?market=in").json()
+    assert snap["currency"] == "INR"
+    assert any(x["id"] == pid for x in snap["data"]["positions"])
+    assert client.delete(f"/api/portfolio/positions/{pid}").status_code == 200
+    alert = client.post("/api/alerts",
+                        json={"symbol": "SBIN", "condition": "Price", "level": 99, "market": "in"})
+    aid = alert.json()["data"]["id"]
+    check = client.post("/api/alerts/check?market=in")
+    assert check.status_code == 200 and check.json()["data"]["market"] == "in"
+    assert any(ring["symbol"] == "SBIN" for ring in check.json()["data"]["rings"])
+    assert client.delete(f"/api/alerts/{aid}").status_code == 200
+    ticket = client.post("/api/order-ticket/preview-ui",
+                         json={"symbol": "RELIANCE", "shares": 10, "price": 1200,
+                               "stop": 1180, "target": 1240, "market": "in"})
+    d = ticket.json()["data"]
+    assert d["currency"] == "INR" and "₹" in d["summary"] and d["paper_only"] is True
+
+
+def test_india_overview_mocked():
+    r = client.get("/api/market/overview?market=in")
+    assert r.status_code == 200
+    names = [i["name"] for i in r.json()["data"]["indices"]]
+    assert "Nifty 50" in names and r.json()["data"]["currency"] == "INR"

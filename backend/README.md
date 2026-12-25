@@ -34,6 +34,17 @@ Finance chart/RSS (scanner, entry, Time Machine, news, quotes), Stooq
 (congressional filings), Nasdaq Trader symbol directory (scanner universe
 in the original skill CLI).
 
+## Markets (US / India)
+
+Every endpoint accepts `market=us|in` (query param or JSON field, default
+`us`; US responses are unchanged). India (`app/market.py`) uses Yahoo NSE
+symbols (`.NS`), INR, IST 09:15–15:30 Mon–Fri session logic and a hardcoded
+Nifty 50 scanner universe (constituents recorded 2026-12-25). The skill
+modules stay unmodified US logic; India session handling wraps their
+indicator/setup primitives. Fundamentals (SEC) and congressional trades
+return a structured 501 "US-only / not available for Indian market yet" in
+India mode — never faked. NSE holidays are not modelled.
+
 ## Tests
 
 ```sh

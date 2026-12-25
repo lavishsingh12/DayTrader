@@ -1,5 +1,5 @@
 export const setupTypes = ["Opening-range breakout", "Flag", "Oversold bounce", "20-day high"] as const;
-export const universes = ["US stocks", "S&P 500", "Nasdaq 100"] as const;
+export const universes = ["US stocks", "S&P 500", "Nasdaq 100", "Nifty 50"] as const;
 export const newsTags = ["earnings", "analyst", "deal", "halt", "SEC filing"] as const;
 export type NewsTag = typeof newsTags[number];
 export interface TraderScannerRow {

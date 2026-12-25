@@ -22,6 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from . import market as mkt
 from . import store
 from .skills import (trader_alerts, trader_analyst, trader_broker, trader_budget,
                      trader_entry, trader_exit, trader_news, trader_pelosi,
@@ -83,7 +84,22 @@ def quote_pct(q):
     return q.get("pct") or q.get("change_pct")
 
 
-def clean_symbol(symbol):
+def market_of(value="us"):
+    """Validated market id ('us' default, 'in' for India/NSE)."""
+    m = mkt.normalize_market(value)
+    if m is None:
+        raise HTTPException(422, {"error": f"Unknown market: {value!r} (use 'us' or 'in')",
+                                  "demo_fallback": False})
+    return m
+
+
+def clean_symbol(symbol, market="us"):
+    if market == "in":
+        sym = mkt.clean_india_symbol(symbol)
+        if not sym:
+            raise HTTPException(422, {"error": f"Invalid NSE ticker symbol: {symbol!r}",
+                                      "demo_fallback": False})
+        return sym
     sym = str(symbol or "").strip().upper()
     if not TICKER.match(sym):
         raise HTTPException(422, {"error": f"Invalid ticker symbol: {symbol!r}", "demo_fallback": False})
@@ -112,8 +128,11 @@ def cfg_from_settings(extra=None):
 # ---------------------------------------------------------------- live data
 # Isolated so tests can monkeypatch these and stay offline/deterministic.
 
-def fetch_quotes(symbols):
-    """{SYM: quote} via trader-alerts (Yahoo chart, Stooq fallback per skill)."""
+def fetch_quotes(symbols, market="us"):
+    """{SYM: quote} via trader-alerts (Yahoo chart, Stooq fallback per skill).
+    India: Yahoo .NS symbols via app.market (the skill's symbol handling is US)."""
+    if market == "in":
+        return mkt.fetch_quotes_india(symbols)
     quotes, errors = trader_alerts.get_quotes(symbols, source="yahoo", pause=0)
     if not quotes and symbols:
         q2, e2 = trader_alerts.get_quotes(symbols, source="stooq", pause=0)
@@ -121,7 +140,9 @@ def fetch_quotes(symbols):
     return quotes, errors
 
 
-def fetch_chart_text(symbol, rng="1d", interval="5m"):
+def fetch_chart_text(symbol, rng="1d", interval="5m", market="us"):
+    if market == "in":
+        return mkt.fetch_chart_text(symbol, "in", rng, interval)
     return trader_entry.yahoo_get(trader_entry.chart_path(symbol, rng, interval))
 
 
@@ -165,9 +186,25 @@ def scanner_score(hit):
     return max(0, min(100, int(round(score))))
 
 
-def run_scanner(symbols, min_price=5.0, min_volume=0):
-    data, _failed = trader_scanner.fetch_spark(symbols, "3mo", "1d", 0)
+def run_scanner(symbols, min_price=5.0, min_volume=0, market="us"):
     now = _dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None)
+    if market == "in":
+        data = mkt.fetch_spark_india(symbols, "3mo", "1d")
+        hits, counts, last_date = mkt.scan_india(data, symbols, now, min_price, min_volume)
+        for hit in hits:
+            if hit.get("relative_volume") is None:
+                # Spark feed carries no volume series; fetch the hit's chart.
+                try:
+                    chart = trader_scanner.parse_chart(
+                        mkt.fetch_chart_text(hit["symbol"], "in", "3mo", "1d"),
+                        hit["symbol"] + ".NS")
+                    mkt._enrich_india_hit(hit, chart, now)
+                except Exception:
+                    pass
+            hit["score"] = scanner_score(hit)
+        hits.sort(key=lambda h: (-h["score"], h["symbol"]))
+        return hits, counts, last_date
+    data, _failed = trader_scanner.fetch_spark(symbols, "3mo", "1d", 0)
     hits, counts, last_date = trader_scanner.scan_daily(data, symbols, now, min_price, min_volume)
     for hit in hits:
         series = data.get(hit["symbol"])
@@ -187,7 +224,28 @@ def run_scanner(symbols, min_price=5.0, min_volume=0):
     return hits, counts, last_date
 
 
-def run_news(tickers, hours=48):
+def run_news_india(tickers, hours=48):
+    """Yahoo headline RSS for NSE symbols (region=IN). No SEC 8-K for India."""
+    items, errors = [], []
+    for t in tickers:
+        try:
+            items += trader_news.parse_rss(
+                mkt.http_get(mkt.india_news_url(t)).encode("utf-8"), t)
+        except Exception as exc:  # noqa: BLE001
+            errors.append("headlines for %s: %s" % (t, exc))
+    watch = {t: None for t in tickers}
+    items = trader_news.dedupe(trader_news.tag(items, watch))
+    quotes, _e = fetch_quotes(tickers, "in")
+    moves = [{"ticker": t, "price": q["price"], "prev_close": q.get("prev_close"),
+              "pct": quote_pct(q)} for t, q in quotes.items()]
+    now = _dt.datetime.now(_dt.timezone.utc)
+    selected = trader_news.select(items, {}, now, hours=hours, show_all=True)
+    return trader_news._json_ready(selected), moves, errors, False
+
+
+def run_news(tickers, hours=48, market="us"):
+    if market == "in":
+        return run_news_india(tickers, hours)
     ua = sec_user_agent()
     fetcher = trader_news.Fetcher(sec_ua=ua)
     state, errors = {}, []
@@ -321,30 +379,35 @@ def health():
 
 
 @app.get("/api/market/clock")
-def market_clock():
+def market_clock(market: str = "us"):
+    m = market_of(market)
     now = _dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None)
-    return envelope(trader_alerts.market_status(now))
+    status = mkt.india_status(now) if m == "in" else trader_alerts.market_status(now)
+    return envelope({**status, "market": m, "currency": mkt.currency(m)})
 
 
 @app.get("/api/quote/{symbol}")
-def quote(symbol: str):
-    sym = clean_symbol(symbol)
-    quotes, errors = fetch_quotes([sym])
+def quote(symbol: str, market: str = "us"):
+    m = market_of(market)
+    sym = clean_symbol(symbol, m)
+    quotes, errors = fetch_quotes([sym], m)
     if sym not in quotes:
         raise live_error(f"No live quote for {sym}: {'; '.join(errors) or 'source unavailable'}")
-    return envelope(quotes[sym])
+    return envelope({**quotes[sym], "market": m, "currency": mkt.currency(m)})
 
 
 # ------------------------------------------------------------------ scanner
-def scanner_rows(hits):
+def scanner_rows(hits, market="us"):
     rows = []
     for h in hits:
         setup = SETUP_LABELS.get((h.get("setups") or ["orb"])[0], "Opening-range breakout")
         rows.append({
-            "symbol": h["symbol"], "company": h["symbol"], "price": h["price"],
+            "symbol": h["symbol"], "company": h.get("company") or h["symbol"], "price": h["price"],
             "changePercent": h.get("change_pct") or 0.0, "orHigh": h["price"], "orLow": h["price"],
             "volume": h.get("volume") or 0, "relativeVolume": h.get("relative_volume") or 0.0,
-            "setup": setup, "score": h.get("score") or scanner_score(h), "universes": ["US stocks"],
+            "setup": setup, "score": h.get("score") or scanner_score(h),
+            "universes": ["Nifty 50"] if market == "in" else ["US stocks"],
+            "market": market, "currency": mkt.currency(market),
             "availableAt": "", "rsi": h.get("rsi"), "setups": h.get("setups"),
             "closeDate": h.get("close_date"), "status": "Daily setup match",
             "marketCap": 0,
@@ -353,6 +416,7 @@ def scanner_rows(hits):
 
 
 class ScannerIn(BaseModel):
+    market: str = "us"
     symbols: list[str] | None = None
     query: str = ""
     setup: str = "all"
@@ -361,10 +425,11 @@ class ScannerIn(BaseModel):
     limit: int = Field(default=50, ge=1, le=200)
 
 
-def _scan(symbols, min_price, min_volume):
-    symbols = [clean_symbol(s) for s in symbols][:200]
+def _scan(symbols, min_price, min_volume, market="us"):
+    symbols = [clean_symbol(s, market) for s in symbols][:200]
     try:
-        hits, counts, last_date = run_scanner(symbols, min_price or 5.0, int(min_volume or 0))
+        hits, counts, last_date = run_scanner(symbols, min_price or 5.0,
+                                              int(min_volume or 0), market)
     except Exception as exc:
         raise live_error(f"Scanner live source unavailable: {exc}")
     if counts.get("fetched", 0) == 0:
@@ -374,27 +439,34 @@ def _scan(symbols, min_price, min_volume):
 
 @app.post("/api/scanner/run")
 def scanner_run(body: ScannerIn):
-    symbols = body.symbols or [r["symbol"] for r in store.watchlist()] or store.DEFAULT_WATCHLIST
-    hits, counts, last_date = _scan(symbols, body.minPrice, body.minVolume)
-    rows = scanner_rows(hits)
+    m = market_of(body.market)
+    if body.symbols:
+        symbols = body.symbols
+    elif m == "in":
+        symbols = mkt.NIFTY_50
+    else:
+        symbols = [r["symbol"] for r in store.watchlist()] or store.DEFAULT_WATCHLIST
+    hits, counts, last_date = _scan(symbols, body.minPrice, body.minVolume, m)
+    rows = scanner_rows(hits, m)
     if body.query:
         q = body.query.upper()
         rows = [r for r in rows if q in r["symbol"]]
     if body.setup and body.setup != "all":
         rows = [r for r in rows if r["setup"] == body.setup]
-    return envelope(rows[:body.limit], counts=counts,
+    return envelope(rows[:body.limit], counts=counts, market=m, currency=mkt.currency(m),
                     as_of=str(last_date) if last_date else None,
-                    note="Daily setup matches from Yahoo daily closes; a setup match is not a recommendation.")
+                    note="Daily setup matches from Yahoo daily closes (%s); a setup match "
+                         "is not a recommendation." % ("NSE, IST" if m == "in" else "US"))
 
 
 @app.get("/api/scanner/results")
-def scanner_results(q: str = "", setup: str = "all"):
-    return scanner_run(ScannerIn(query=q, setup=setup))
+def scanner_results(q: str = "", setup: str = "all", market: str = "us"):
+    return scanner_run(ScannerIn(query=q, setup=setup, market=market))
 
 
 @app.get("/api/scanner/ui")
-def scanner_ui():
-    return scanner_run(ScannerIn())
+def scanner_ui(market: str = "us"):
+    return scanner_run(ScannerIn(market=market))
 
 
 # --------------------------------------------------------------------- news
@@ -404,11 +476,15 @@ TAG_MAP = {"earnings": "earnings", "analyst": "analyst", "deal": "deal",
 
 
 @app.get("/api/news")
-def news(symbol: str = "", tickers: str = "", hours: int = Query(48, ge=1, le=720)):
-    syms = [clean_symbol(s) for s in re.split(r"[,\s]+", tickers or symbol) if s] \
-        or [r["symbol"] for r in store.watchlist()]
+def news(symbol: str = "", tickers: str = "", hours: int = Query(48, ge=1, le=720),
+         market: str = "us"):
+    m = market_of(market)
+    default_syms = (mkt.INDIA_NEWS_TICKERS if m == "in"
+                    else [r["symbol"] for r in store.watchlist()])
+    syms = [clean_symbol(s, m) for s in re.split(r"[,\s]+", tickers or symbol) if s] \
+        or default_syms
     try:
-        items, moves, errors, sec_on = run_news(syms[:10], hours)
+        items, moves, errors, sec_on = run_news(syms[:10], hours, m)
     except Exception as exc:
         raise live_error(f"News live source unavailable: {exc}")
     if not items and errors:
@@ -425,17 +501,26 @@ def news(symbol: str = "", tickers: str = "", hours: int = Query(48, ge=1, le=72
             "tags": sorted({TAG_MAP[t] for t in (it.get("tags") or []) if t in TAG_MAP}),
             "isNew": True,
         })
+    note = None
+    if m == "in":
+        note = "Yahoo Finance headlines for NSE symbols; SEC 8-K filings are US-only."
+    elif not sec_on:
+        note = "SEC filings skipped: set SEC_USER_AGENT on the backend."
     return envelope(out, moves=moves, errors=errors, sec_enabled=sec_on,
-                    note=None if sec_on else "SEC filings skipped: set SEC_USER_AGENT on the backend.")
+                    market=m, currency=mkt.currency(m), note=note)
 
 
 @app.get("/api/news/ui")
-def news_ui(tickers: str = "NVDA,AAPL,TSLA,MSFT,AMD,PLTR", hours: int = 48):
-    return news(tickers=tickers, hours=hours)
+def news_ui(tickers: str = "", hours: int = 48, market: str = "us"):
+    m = market_of(market)
+    default = ",".join(mkt.INDIA_NEWS_TICKERS if m == "in"
+                       else ["NVDA", "AAPL", "TSLA", "MSFT", "AMD", "PLTR"])
+    return news(tickers=tickers or default, hours=hours, market=m)
 
 
 # -------------------------------------------------------------------- entry
 class EntryIn(BaseModel):
+    market: str = "us"
     symbol: str
     setup: str = "orb"
     level: float | None = None
@@ -445,18 +530,26 @@ class EntryIn(BaseModel):
     context: str = ""
 
 
-def _entry(symbol, setup, level, interval, or_minutes):
-    sym = clean_symbol(symbol)
+def _entry(symbol, setup, level, interval, or_minutes, market="us"):
+    sym = clean_symbol(symbol, market)
     interval = interval.replace(" min", "m").replace(" ", "")
     if interval not in ("1m", "5m"):
         interval = "5m"
     setup_key = "level" if (level or "level" in setup.lower()) else "orb"
+    now = _dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None)
+    if market == "in":
+        try:
+            # 5d so the most recent NSE session is present on weekends/holidays
+            text = fetch_chart_text(sym, "5d", interval, "in")
+            chart = trader_entry.parse_chart(text, sym + ".NS")
+        except Exception as exc:
+            raise live_error(f"Entry bars unavailable for {sym}: {exc}")
+        return sym, mkt.india_entry(chart, now, setup_key, level, or_minutes)
     try:
         text = fetch_chart_text(sym, "1d", interval)
         chart = trader_entry.parse_chart(text, sym)
     except Exception as exc:
         raise live_error(f"Entry bars unavailable for {sym}: {exc}")
-    now = _dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None)
     try:
         res = trader_entry.evaluate(chart, now, setup=setup_key, or_minutes=or_minutes,
                                     interval=interval, level=level)
@@ -467,30 +560,37 @@ def _entry(symbol, setup, level, interval, or_minutes):
 
 @app.post("/api/entry/analyze")
 def entry_analyze(body: EntryIn):
+    m = market_of(body.market)
     sym, res = _entry(body.symbol, body.setup, body.level or body.trigger,
-                      body.interval, body.orMinutes)
+                      body.interval, body.orMinutes, m)
     pub = trader_entry.public(res)
     bars = res.get("_bars") or []
     store.history_add(sym, "Entry", str(pub.get("status", "")).title() or "Checked", "neutral",
                       f"Entry check ({body.setup}): status {pub.get('status')}.",
                       [{"label": "Status", "value": str(pub.get("status"))}])
-    return envelope({**pub, "bars": [{"time": b.get("time") or b.get("label") or "",
-                                      "close": b.get("close")} for b in bars if b.get("close") is not None]})
+    return envelope({**pub, "market": m, "currency": mkt.currency(m),
+                     "bars": [{"time": b.get("time") or b.get("label") or "",
+                               "close": b.get("close")} for b in bars if b.get("close") is not None]})
 
 
 @app.post("/api/entry/ui")
 def entry_ui(body: EntryIn):
+    m = market_of(body.market)
     sym, res = _entry(body.symbol, body.setup, body.level or body.trigger,
-                      body.interval, body.orMinutes)
+                      body.interval, body.orMinutes, m)
     bars = [{"time": (b.get("time") or b.get("label") or ""), "close": b["close"]}
             for b in (res.get("_bars") or []) if b.get("close") is not None]
     if not bars:
         raise live_error(f"No completed bars yet for {sym} today.")
-    return envelope({"symbol": sym, "bars": bars, "status": res.get("status")})
+    return envelope({"symbol": sym, "bars": bars, "status": res.get("status"),
+                     "market": m, "currency": mkt.currency(m),
+                     "opening_range": res.get("opening_range"),
+                     "session_note": res.get("session_note")})
 
 
 # --------------------------------------------------------------------- exit
 class ExitIn(BaseModel):
+    market: str = "us"
     symbol: str = ""
     entryPrice: float
     stopMethod: str = "or-mid"
@@ -532,7 +632,7 @@ def _exit(body: ExitIn):
 def exit_plan(body: ExitIn):
     plan = _exit(body)
     if body.symbol:
-        store.history_add(clean_symbol(body.symbol), "Exit", f"{body.targetR:g}R Plan", "neutral",
+        store.history_add(clean_symbol(body.symbol, market_of(body.market)), "Exit", f"{body.targetR:g}R Plan", "neutral",
                           f"Exit plan: stop {plan['stop']}, target {plan['target']}.",
                           [{"label": "Stop", "value": str(plan["stop"])},
                            {"label": "Target", "value": str(plan["target"])}])
@@ -549,7 +649,7 @@ def exit_ui(body: ExitIn):
     if body.orHigh is None and body.orLow is None and "custom" not in body.stopMethod.lower():
         if not body.symbol:
             raise live_error("No symbol supplied, so no live opening range; demo fallback.", 503)
-        _sym, res = _entry(body.symbol, "orb", None, "5m", 15)
+        _sym, res = _entry(body.symbol, "orb", None, "5m", 15, market_of(body.market))
         orr = res.get("opening_range")
         if not orr:
             raise live_error("Opening range not formed yet today; demo fallback.", 503)
@@ -562,6 +662,7 @@ def exit_ui(body: ExitIn):
 
 # -------------------------------------------------------------- timemachine
 class TimeMachineIn(BaseModel):
+    market: str = "us"
     symbol: str
     setup: str = ""
     entry: float | None = None
@@ -572,11 +673,12 @@ class TimeMachineIn(BaseModel):
 
 
 def _timemachine(body: TimeMachineIn):
-    sym = clean_symbol(body.symbol)
+    m = market_of(body.market)
+    sym = clean_symbol(body.symbol, m)
     entry, stop, target = body.entry, body.stop, body.target
     assumption = None
     if not (entry and stop and target):
-        quotes, _e = fetch_quotes([sym])
+        quotes, _e = fetch_quotes([sym], m)
         price = (quotes.get(sym) or {}).get("price") or (quotes.get(sym) or {}).get("last")
         if not price:
             raise live_error(f"No live price for {sym} to anchor the replay plan.")
@@ -584,6 +686,17 @@ def _timemachine(body: TimeMachineIn):
         stop, target = round(entry * 0.98, 2), round(entry * 1.04, 2)
         assumption = (f"Plan anchored to latest price {entry}: stop 2% below, target 4% above "
                       "(2R). Pass entry/stop/target for your own plan.")
+    if m == "in":
+        try:
+            text = fetch_chart_text(sym, "60d", "5m", "in")
+            chart = trader_entry.parse_chart(text, sym + ".NS")
+            doc = mkt.india_time_machine(chart, entry, stop, target,
+                                         body.entryTime, body.simulations)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise live_error(f"Time Machine could not run for {sym}: {exc}")
+        return sym, doc, assumption
     plan_date = _dt.date.today()
     while not trader_alerts.trading_day(plan_date)[0]:
         plan_date -= _dt.timedelta(days=1)
@@ -610,7 +723,8 @@ def timemachine_run(body: TimeMachineIn):
     store.history_add(sym, "Time Machine", "Replay", "neutral",
                       doc.get("verdict") or "Monte Carlo replay (simulation, not prediction).",
                       [{"label": "Simulations", "value": str(body.simulations)}])
-    return envelope({**doc, "assumption": assumption,
+    return envelope({**doc, "assumption": assumption, "market": market_of(body.market),
+                     "currency": mkt.currency(market_of(body.market)),
                      "note": "Simulation from the stock's own recent 5-minute bars, not a prediction."})
 
 
@@ -632,6 +746,7 @@ def timemachine_ui(body: TimeMachineIn):
 
 # --------------------------------------------------------- position sizing
 class SizeIn(BaseModel):
+    market: str = "us"
     symbol: str = "NVDA"
     account: float | None = None
     balance: float | None = None
@@ -658,7 +773,7 @@ def _size(body: SizeIn):
     cfg = cfg_from_settings({"budget": account, "max_loss_per_trade_usd": max_loss,
                              "cash_buffer_pct": 0, "max_position_pct": 100,
                              "max_order_usd": max(account, 4000)})
-    plan = {"symbol": clean_symbol(body.symbol), "entry": entry, "stop": stop,
+    plan = {"symbol": clean_symbol(body.symbol, market_of(body.market)), "entry": entry, "stop": stop,
             "target": target, "date": None}
     try:
         result = trader_budget.size_trade(plan, cfg, budget=account, cash=body.cash)
@@ -675,7 +790,9 @@ def position_sizing(body: SizeIn):
                       f"Sized {result['qty']} shares; max loss ${result['max_loss']} at the stop.",
                       [{"label": "Shares", "value": str(result["qty"])},
                        {"label": "Max loss", "value": f"${result['max_loss']}"}])
-    return envelope({**result, "shares": result["qty"], "capitalRequired": result["cost"],
+    return envelope({**result, "market": market_of(body.market),
+                     "currency": mkt.currency(market_of(body.market)),
+                     "shares": result["qty"], "capitalRequired": result["cost"],
                      "maximumRisk": result["max_loss"], "stopLossExposure": result["max_loss"],
                      "bracket_order_preview": order, "paper_only": True,
                      "summary": f"{result['qty']} shares, bound by {result['bound_by']}; "
@@ -692,6 +809,7 @@ def position_sizing_ui(body: SizeIn):
 
 # --------------------------------------------------------------------- risk
 class RiskIn(BaseModel):
+    market: str = "us"
     symbol: str = "NVDA"
     entry: float | None = None
     entryPrice: float | None = None
@@ -722,13 +840,16 @@ def _risk(body: RiskIn):
         raise HTTPException(422, {"error": "entry and stop are required", "demo_fallback": False})
     target = body.target or round(entry + 2 * (entry - stop), 2)
     account = body.account or float(store.settings()["accountSize"])
+    window_start, window_end = body.windowStart, body.windowEnd
+    if market_of(body.market) == "in" and (window_start, window_end) == ("09:45", "15:30"):
+        window_start, window_end = "09:30", "15:15"  # IST entry window
     cfg = cfg_from_settings({
         "budget": account, "max_loss_per_trade_usd": body.maxLoss,
         "max_daily_loss_usd": body.dailyLimit, "max_trades_per_day": body.maxTrades,
-        "min_reward_risk": body.minRR, "no_entries_before": body.windowStart,
-        "no_entries_after": body.windowEnd, "max_position_pct": body.maxPosition,
+        "min_reward_risk": body.minRR, "no_entries_before": window_start,
+        "no_entries_after": window_end, "max_position_pct": body.maxPosition,
         "pdt_guard": body.pdt, "cash_buffer_pct": 0, "max_order_usd": max(account, 4000)})
-    order = {"symbol": clean_symbol(body.symbol), "side": "buy", "qty": str(int(body.shares)),
+    order = {"symbol": clean_symbol(body.symbol, market_of(body.market)), "side": "buy", "qty": str(int(body.shares)),
              "type": "limit", "time_in_force": "day", "limit_price": str(entry),
              "order_class": "bracket", "take_profit_limit_price": str(target),
              "stop_loss_stop_price": str(stop),
@@ -751,11 +872,13 @@ def risk_check(body: RiskIn):
     result = _risk(body)
     first = (result.get("results") or [{}])[0]
     verdict = "PASS" if first.get("verdict") == "PASS" else "BLOCK"
-    store.history_add(clean_symbol(body.symbol), "Risk", verdict,
+    store.history_add(clean_symbol(body.symbol, market_of(body.market)), "Risk", verdict,
                       "positive" if verdict == "PASS" else "negative",
                       f"Risk check {verdict} for {int(body.shares)} shares.",
                       [{"label": "Verdict", "value": verdict}])
-    return envelope({**result, "verdict": verdict, "paper_only": True})
+    return envelope({**result, "verdict": verdict, "paper_only": True,
+                     "market": market_of(body.market),
+                     "currency": mkt.currency(market_of(body.market))})
 
 
 @app.post("/api/risk/ui")
@@ -777,6 +900,7 @@ def risk_ui(body: RiskIn):
 
 # ------------------------------------------------- order ticket (paper only)
 class TicketIn(BaseModel):
+    market: str = "us"
     symbol: str
     shares: float
     price: float
@@ -789,7 +913,8 @@ class TicketIn(BaseModel):
 def ticket_preview(body: TicketIn):
     """PAPER PREVIEW ONLY. Renders the plain-language ticket via trader-broker
     logic. Never sends an order, never reads broker keys."""
-    sym = clean_symbol(body.symbol)
+    m = market_of(body.market)
+    sym = clean_symbol(body.symbol, m)
     if body.side.lower() != "buy":
         raise HTTPException(422, {"error": "Long-side paper preview only", "demo_fallback": False})
     order = {"symbol": sym, "side": "buy", "qty": str(int(body.shares)), "type": "limit",
@@ -798,8 +923,12 @@ def ticket_preview(body: TicketIn):
              "stop_loss_stop_price": str(body.stop),
              "plan": {"entry": body.price, "stop": body.stop, "target": body.target}}
     loss, _stop = trader_broker.max_loss(order)
+    summary = trader_broker.plain(order)
+    if m == "in":
+        summary = summary.replace("$", "₹") + " (NSE, IST)"
     return envelope({
-        "summary": trader_broker.plain(order) + " — PAPER PREVIEW, nothing submitted.",
+        "summary": summary + " — PAPER PREVIEW, nothing submitted.",
+        "market": m, "currency": mkt.currency(m),
         "plain_parts": trader_broker.plain_parts(order),
         "value": round(body.shares * body.price, 2),
         "loss": loss if loss is not None else round(body.shares * (body.price - body.stop), 2),
@@ -815,6 +944,7 @@ def ticket_preview_ui(body: TicketIn):
 
 # ------------------------------------------------------------------- alerts
 class AlertIn(BaseModel):
+    market: str = "us"
     symbol: str = ""
     condition: str = "Price"
     type: str | None = None
@@ -830,16 +960,16 @@ def _alert_ui(r):
 
 
 @app.get("/api/alerts")
-def alerts_list():
-    rules, _hist = store.alerts()
+def alerts_list(market: str = "us"):
+    rules, _hist = store.alerts(market_of(market))
     return envelope([{"id": r["id"], "symbol": r["symbol"], "type": r["condition"],
                       "threshold": r["level"], "enabled": r["status"] == "Active",
                       "createdAt": r.get("created_at")} for r in rules])
 
 
 @app.get("/api/alerts/ui")
-def alerts_ui():
-    rules, hist = store.alerts()
+def alerts_ui(market: str = "us"):
+    rules, hist = store.alerts(market_of(market))
     return envelope({"rules": [_alert_ui(r) for r in rules],
                      "history": [{"id": h["id"], "symbol": h["symbol"],
                                   "condition": h["condition"], "detail": h["detail"],
@@ -850,11 +980,11 @@ def alerts_ui():
 def alerts_create(body: AlertIn):
     condition = body.type or body.condition
     level = body.level if body.level is not None else body.threshold
-    symbol = clean_symbol(body.symbol) if body.symbol else ""
+    symbol = clean_symbol(body.symbol, market_of(body.market)) if body.symbol else ""
     if condition in ("Price", "Stop", "Target", "Stop-loss") and not level:
         raise HTTPException(422, {"error": "A positive level is required for this alert", "demo_fallback": False})
     created = store.alert_add(symbol, condition, level,
-                              "Active" if body.enabled else "Paused")
+                              "Active" if body.enabled else "Paused", market_of(body.market))
     return envelope({**created, "type": condition, "threshold": level,
                      "enabled": body.enabled, "createdAt": now_iso()})
 
@@ -878,14 +1008,15 @@ def alerts_delete(alert_id: str):
 
 
 @app.post("/api/alerts/check")
-def alerts_check():
+def alerts_check(market: str = "us"):
     """Evaluate active price alerts against live quotes (trader-alerts logic).
     An alert ringing sends no order and no notification from this backend."""
-    rules, _hist = store.alerts()
+    m = market_of(market)
+    rules, _hist = store.alerts(m)
     active = [r for r in rules if r["status"] == "Active" and r["symbol"] and r["level"]]
     if not active:
-        return envelope({"rings": [], "checked": 0})
-    quotes, errors = fetch_quotes(sorted({r["symbol"] for r in active}))
+        return envelope({"rings": [], "checked": 0, "market": m})
+    quotes, errors = fetch_quotes(sorted({r["symbol"] for r in active}), m)
     if not quotes:
         raise live_error(f"Alert quotes unavailable: {'; '.join(errors)}")
     type_map = {"Price": "above", "Target": "target", "Stop": "stop", "Stop-loss": "stop"}
@@ -893,19 +1024,43 @@ def alerts_check():
                     "type": type_map.get(r["condition"], "above"), "price": r["level"]}
                    for r in active]
     now = _dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None)
-    rings, _state = trader_alerts.evaluate(
-        skill_rules, quotes, trader_alerts.market_status(now), {}, now)
+    if m == "in":
+        # Price alerts only; evaluate() message text is US-flavoured, so ring
+        # India alerts directly against live NSE quotes with ₹ wording.
+        rings = []
+        for r in skill_rules:
+            q = quotes.get(r["symbol"])
+            if not q:
+                continue
+            hit = q["price"] >= r["price"] if r["type"] in ("above", "target") else q["price"] <= r["price"]
+            if hit:
+                rings.append({"id": r["id"], "symbol": r["symbol"],
+                              "message": "%s is ₹%.2f, crossing your alert level ₹%s (NSE)."
+                                         % (r["symbol"], q["price"], r["price"])})
+    else:
+        rings, _state = trader_alerts.evaluate(
+            skill_rules, quotes, trader_alerts.market_status(now), {}, now)
     for ring in rings:
         store.alert_history_add(ring.get("symbol", ""), "Price", ring.get("message", "Alert rang"))
         store.alert_update(ring["id"], status="Triggered")
-    return envelope({"rings": rings, "checked": len(active), "quotes": quotes})
+    return envelope({"rings": rings, "checked": len(active), "quotes": quotes, "market": m})
 
 
 # ------------------------------------------------------------- fundamentals
+INDIA_FUNDAMENTALS_NOTE = (
+    "Fundamentals are not available for the Indian market yet: the current "
+    "source is SEC EDGAR (US filings only) and no reliable free keyless "
+    "Indian filings source is wired in. Nothing is faked; switch to US for "
+    "SEC fundamentals.")
+
+
 @app.get("/api/analyst/analyze")
 @app.get("/api/fundamentals")
-def fundamentals(symbol: str, quarters: int = Query(4, ge=1, le=12)):
-    sym = clean_symbol(symbol)
+def fundamentals(symbol: str, quarters: int = Query(4, ge=1, le=12), market: str = "us"):
+    m = market_of(market)
+    sym = clean_symbol(symbol, m)
+    if m == "in":
+        raise live_error(INDIA_FUNDAMENTALS_NOTE, 501)
     try:
         result, filings = run_fundamentals(sym, quarters)
     except HTTPException:
@@ -930,7 +1085,9 @@ def fundamentals(symbol: str, quarters: int = Query(4, ge=1, le=12)):
 
 
 @app.get("/api/fundamentals/ui")
-def fundamentals_ui(symbols: str = "NVDA,AAPL,MSFT", quarters: int = 4):
+def fundamentals_ui(symbols: str = "NVDA,AAPL,MSFT", quarters: int = 4, market: str = "us"):
+    if market_of(market) == "in":
+        raise live_error(INDIA_FUNDAMENTALS_NOTE, 501)
     out = []
     for raw in re.split(r"[,\s]+", symbols):
         if not raw:
@@ -960,7 +1117,11 @@ _SIDE = {"P": "Buy", "S": "Sell", "S (partial)": "Sell", "E": "Exchange"}
 
 
 @app.get("/api/congressional/disclosures")
-def congressional(q: str = "", member: str = "", limit: int = Query(25, ge=1, le=100)):
+def congressional(q: str = "", member: str = "", limit: int = Query(25, ge=1, le=100),
+                  market: str = "us"):
+    if market_of(market) == "in":
+        raise live_error("Congressional trades are a US-only feature (US House "
+                         "disclosures); there is no Indian equivalent in DayTrader.", 501)
     trades, filings, parsed = run_congressional_trades(member or q, limit)
     if trades:
         return envelope([{"memberName": t["member"], "symbol": t.get("ticker") or "",
@@ -985,7 +1146,10 @@ def congressional(q: str = "", member: str = "", limit: int = Query(25, ge=1, le
 
 
 @app.get("/api/congressional/ui")
-def congressional_ui(member: str = "", limit: int = 25):
+def congressional_ui(member: str = "", limit: int = 25, market: str = "us"):
+    if market_of(market) == "in":
+        raise live_error("Congressional trades are a US-only feature (US House "
+                         "disclosures); there is no Indian equivalent in DayTrader.", 501)
     trades, filings, parsed = run_congressional_trades(member, limit)
     if trades:
         return envelope([{"id": f"{t.get('doc_id')}-{i}", "member": t["member"] or "",
@@ -1008,16 +1172,17 @@ def congressional_ui(member: str = "", limit: int = 25):
 
 # ---------------------------------------------------------------- watchlist
 class WatchIn(BaseModel):
+    market: str = "us"
     symbol: str
     notes: str = ""
 
 
-def _watch_rows():
-    rows = store.watchlist()
+def _watch_rows(market="us"):
+    rows = store.watchlist(market)
     quotes, _errors = ({}, [])
     if rows:
         try:
-            quotes, _errors = fetch_quotes([r["symbol"] for r in rows])
+            quotes, _errors = fetch_quotes([r["symbol"] for r in rows], market)
         except Exception:
             quotes = {}
     out = []
@@ -1028,33 +1193,38 @@ def _watch_rows():
                     "price": price, "changePercent": quote_pct(q),
                     "rsi": 0, "relativeVolume": 0, "setup": "Watching",
                     "status": "Live quote" if price else "Quote unavailable",
+                    "market": market, "currency": mkt.currency(market),
                     "notes": r.get("notes") or ""})
     return out
 
 
 @app.get("/api/watchlists")
 @app.get("/api/watchlist/ui")
-def watchlist_list():
-    return envelope(_watch_rows())
+def watchlist_list(market: str = "us"):
+    m = market_of(market)
+    return envelope(_watch_rows(m), market=m, currency=mkt.currency(m))
 
 
 @app.post("/api/watchlists")
 def watchlist_add(body: WatchIn):
-    sym = clean_symbol(body.symbol)
-    store.watchlist_add(sym, body.notes)
-    row = next((r for r in _watch_rows() if r["symbol"] == sym), {"symbol": sym})
-    return envelope(row)
+    m = market_of(body.market)
+    sym = clean_symbol(body.symbol, m)
+    store.watchlist_add(sym, body.notes, m)
+    row = next((r for r in _watch_rows(m) if r["symbol"] == sym), {"symbol": sym})
+    return envelope(row, market=m, currency=mkt.currency(m))
 
 
 @app.delete("/api/watchlists/{symbol}")
-def watchlist_delete(symbol: str):
-    if not store.watchlist_remove(clean_symbol(symbol)):
+def watchlist_delete(symbol: str, market: str = "us"):
+    m = market_of(market)
+    if not store.watchlist_remove(clean_symbol(symbol, m), m):
         raise HTTPException(404, {"error": "Symbol not on watchlist", "demo_fallback": False})
     return envelope({"deleted": symbol.upper()})
 
 
 # ---------------------------------------------------------------- portfolio
 class PositionIn(BaseModel):
+    market: str = "us"
     symbol: str
     shares: float | None = None
     quantity: float | None = None
@@ -1063,12 +1233,12 @@ class PositionIn(BaseModel):
     notes: str = ""
 
 
-def _portfolio_ui():
-    positions = store.portfolio()
+def _portfolio_ui(market="us"):
+    positions = store.portfolio(market)
     quotes = {}
     if positions:
         try:
-            quotes, _e = fetch_quotes(sorted({p["symbol"] for p in positions}))
+            quotes, _e = fetch_quotes(sorted({p["symbol"] for p in positions}), market)
         except Exception:
             quotes = {}
     out = []
@@ -1087,27 +1257,31 @@ def _portfolio_ui():
 
 
 @app.get("/api/portfolio")
-def portfolio_list():
-    snap = _portfolio_ui()
+def portfolio_list(market: str = "us"):
+    m = market_of(market)
+    snap = _portfolio_ui(m)
     return envelope([{"id": p["id"], "symbol": p["symbol"], "shares": p["quantity"],
                       "averageEntry": p["avgPrice"], "notes": p["notes"]}
-                     for p in snap["positions"]], cash=snap["cash"], paper_only=True)
+                     for p in snap["positions"]], cash=snap["cash"], paper_only=True,
+                     market=m, currency=mkt.currency(m))
 
 
 @app.get("/api/portfolio/ui")
-def portfolio_ui():
-    return envelope(_portfolio_ui(), paper_only=True)
+def portfolio_ui(market: str = "us"):
+    m = market_of(market)
+    return envelope(_portfolio_ui(m), paper_only=True, market=m, currency=mkt.currency(m))
 
 
 @app.post("/api/portfolio/positions")
 def portfolio_add(body: PositionIn):
-    sym = clean_symbol(body.symbol)
+    m = market_of(body.market)
+    sym = clean_symbol(body.symbol, m)
     qty = body.quantity if body.quantity is not None else body.shares
     avg = body.avgPrice if body.avgPrice is not None else body.averageEntry
     if not qty or not avg or qty <= 0 or avg <= 0:
         raise HTTPException(422, {"error": "quantity/shares and avgPrice/averageEntry must be positive",
                                   "demo_fallback": False})
-    created = store.portfolio_add(sym, qty, avg, body.notes)
+    created = store.portfolio_add(sym, qty, avg, body.notes, m)
     return envelope({"id": created["id"], "symbol": sym, "shares": qty,
                      "averageEntry": avg, "notes": body.notes}, paper_only=True)
 
@@ -1145,10 +1319,12 @@ INDEX_SYMBOLS = [("^GSPC", "SPX", "S&P 500"), ("^IXIC", "NDX", "Nasdaq"),
 
 
 @app.get("/api/market/overview")
-def overview():
-    quotes, errors = fetch_quotes([s for s, _a, _n in INDEX_SYMBOLS])
+def overview(market: str = "us"):
+    m = market_of(market)
+    index_symbols = mkt.INDIA_INDICES if m == "in" else INDEX_SYMBOLS
+    quotes, errors = fetch_quotes([s for s, _a, _n in index_symbols], m)
     indices = []
-    for raw, sym, name in INDEX_SYMBOLS:
+    for raw, sym, name in index_symbols:
         q = quotes.get(raw) or quotes.get(sym) or {}
         price = q.get("price") or q.get("last")
         if price:
@@ -1157,8 +1333,9 @@ def overview():
                             "change": round(price * pct / 100.0, 2), "changePercent": pct})
     if not indices:
         raise live_error(f"Index quotes unavailable: {'; '.join(errors)}")
-    snap = _portfolio_ui()
-    return envelope({"indices": indices, "totalWatchlist": len(store.watchlist()),
+    snap = _portfolio_ui(m)
+    return envelope({"indices": indices, "market": m, "currency": mkt.currency(m),
+                     "totalWatchlist": len(store.watchlist(m)),
                      "activeSessions": 0,
                      "portfolioValue": round(snap["cash"] + sum(
                          p["quantity"] * p["currentPrice"] for p in snap["positions"]), 2),
@@ -1167,15 +1344,16 @@ def overview():
 
 
 @app.get("/api/overview/ui")
-def overview_ui():
-    base = overview()["data"]
+def overview_ui(market: str = "us"):
+    m = market_of(market)
+    base = overview(m)["data"]
     try:
-        setups = scanner_run(ScannerIn(limit=3))["data"][:3]
+        setups = scanner_run(ScannerIn(limit=3, market=m))["data"][:3]
     except HTTPException:
         setups = []
     try:
-        news_rows = news(hours=48)["data"][:3]
+        news_rows = news_ui(hours=48, market=m)["data"][:3]
     except HTTPException:
         news_rows = []
     return envelope({"market": base, "setups": setups, "news": news_rows,
-                     "risk": base["riskStatus"]})
+                     "risk": base["riskStatus"]}, market=m, currency=mkt.currency(m))

@@ -4,6 +4,7 @@ import { z } from "zod";
 import { TraderNewsPage, TraderLoading, TraderError, newsDemoQuery } from "@/features/trader-pages";
 import { workspaceHead } from "@/features/analysis-workspaces";
 import { newsDefaults } from "@/types/trader";
+import { getMarket } from "@/services/market";
 export const Route = createFileRoute("/news")({
   validateSearch: z.object({ tickers: z.string().default("NVDA, AAPL, TSLA, MSFT, AMD, PLTR").catch("NVDA, AAPL, TSLA, MSFT, AMD, PLTR"), hours: z.string().default("24").catch("24"), tags: z.array(z.string()).default([]).catch([]), onlyNew: z.boolean().default(false).catch(false) }),
   loader: ({ context }) => context.queryClient.ensureQueryData(newsDemoQuery),
@@ -18,5 +19,5 @@ function NewsRoute() {
   const search = Route.useSearch();
   const navigate = Route.useNavigate();
   const { data } = useSuspenseQuery(newsDemoQuery);
-  return <TraderNewsPage initialRows={data.data} filters={{ ...newsDefaults, ...search }} onChange={(filters) => { void navigate({ search: filters, replace: true }); }} />;
+  const india = getMarket() === "in"; const filters = { ...newsDefaults, ...search, tickers: india && search.tickers === "NVDA, AAPL, TSLA, MSFT, AMD, PLTR" ? "RELIANCE, TCS, HDFCBANK, INFY, SBIN, ITC" : search.tickers }; return <TraderNewsPage initialRows={data.data} filters={filters} onChange={(filters) => { void navigate({ search: filters, replace: true }); }} />;
 }

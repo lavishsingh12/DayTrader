@@ -10,12 +10,13 @@ import {
 } from './workspace-demo';
 import type { AlertRecord, DataEnvelope, PortfolioPosition } from "@/types/daytrader";
 import { apiRequest, configureApiBaseUrl, postJson, withDemoFallback } from "./api";
+import { getMarket, setMarket, type Market } from "./market";
 
 export const portfolioService = {
   loadAlerts: () =>
-    withDemoFallback(() => apiRequest<Awaited<ReturnType<typeof portfolioService.loadDemoAlerts>>>("/api/alerts/ui"), () => portfolioService.loadDemoAlerts()),
+    withDemoFallback(() => apiRequest<Awaited<ReturnType<typeof portfolioService.loadDemoAlerts>>>(`/api/alerts/ui?market=${getMarket()}`), () => portfolioService.loadDemoAlerts()),
   loadPortfolio: () =>
-    withDemoFallback(() => apiRequest<Awaited<ReturnType<typeof portfolioService.loadDemoPortfolio>>>("/api/portfolio/ui"), () => portfolioService.loadDemoPortfolio()),
+    withDemoFallback(() => apiRequest<Awaited<ReturnType<typeof portfolioService.loadDemoPortfolio>>>(`/api/portfolio/ui?market=${getMarket()}`), () => portfolioService.loadDemoPortfolio()),
   loadHistory: () =>
     withDemoFallback(
       async () => {
@@ -27,6 +28,7 @@ export const portfolioService = {
   loadSettings: () =>
     withDemoFallback(() => apiRequest<Awaited<ReturnType<typeof portfolioService.loadDemoSettings>>>("/api/settings/ui"), () => portfolioService.loadDemoSettings()),
   saveSettings: async (input: DemoSettings) => {
+    if (input.market) setMarket(input.market as Market);
     const saved = await portfolioService.saveDemoSettings(input);
     try {
       await apiRequest("/api/settings/ui", { method: "PUT", body: JSON.stringify(input) });
@@ -48,10 +50,10 @@ export const portfolioService = {
     configureApiBaseUrl(saved.apiBaseUrl);
     return workspaceEnvelope(saved);
   },
-  getPortfolio: () => apiRequest<DataEnvelope<PortfolioPosition[]>>("/api/portfolio"),
-  addPosition: (position: Omit<PortfolioPosition, "id">) => postJson<DataEnvelope<PortfolioPosition>>("/api/portfolio/positions", position),
-  getAlerts: () => apiRequest<DataEnvelope<AlertRecord[]>>("/api/alerts"),
-  createAlert: (alert: Omit<AlertRecord, "id" | "createdAt">) => postJson<DataEnvelope<AlertRecord>>("/api/alerts", alert),
+  getPortfolio: () => apiRequest<DataEnvelope<PortfolioPosition[]>>(`/api/portfolio?market=${getMarket()}`),
+  addPosition: (position: Omit<PortfolioPosition, "id">) => postJson<DataEnvelope<PortfolioPosition>>("/api/portfolio/positions", { ...position, market: getMarket() }),
+  getAlerts: () => apiRequest<DataEnvelope<AlertRecord[]>>(`/api/alerts?market=${getMarket()}`),
+  createAlert: (alert: Omit<AlertRecord, "id" | "createdAt">) => postJson<DataEnvelope<AlertRecord>>("/api/alerts", { ...alert, market: getMarket() }),
   updateAlert: (alert: AlertRecord) => apiRequest<DataEnvelope<AlertRecord>>(`/api/alerts/${alert.id}`, { method: "PUT", body: JSON.stringify(alert) }),
   deleteAlert: (id: string) => apiRequest<void>(`/api/alerts/${id}`, { method: "DELETE" }),
   getHistory: () => apiRequest<DataEnvelope<unknown[]>>("/api/history"),

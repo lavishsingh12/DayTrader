@@ -4,6 +4,7 @@ import { z } from "zod";
 import { TraderScannerPage, TraderLoading, TraderError, scannerDemoQuery } from "@/features/trader-pages";
 import { workspaceHead } from "@/features/analysis-workspaces";
 import { scannerDefaults } from "@/types/trader";
+import { getMarket } from "@/services/market";
 export const Route = createFileRoute("/scanner")({
   validateSearch: z.object({ q: z.string().default("").catch(""), universe: z.string().default("US stocks").catch("US stocks"), setup: z.string().default("all").catch("all"), minPrice: z.string().default("").catch(""), minVolume: z.string().default("").catch(""), relativeVolume: z.string().default("").catch(""), scanTime: z.string().default("16:00").catch("16:00") }),
   loader: ({ context }) => context.queryClient.ensureQueryData(scannerDemoQuery),
@@ -18,5 +19,5 @@ function ScannerRoute() {
   const search = Route.useSearch();
   const navigate = Route.useNavigate();
   const { data } = useSuspenseQuery(scannerDemoQuery);
-  return <TraderScannerPage initialRows={data.data} filters={{ ...scannerDefaults, ...search }} onChange={(filters) => { void navigate({ search: filters, replace: true }); }} />;
+  const india = getMarket() === "in"; const filters = { ...scannerDefaults, ...search, universe: india && search.universe === "US stocks" ? "Nifty 50" : search.universe, scanTime: india && search.scanTime === "16:00" ? "15:30" : search.scanTime }; return <TraderScannerPage initialRows={data.data} filters={filters} onChange={(filters) => { void navigate({ search: filters, replace: true }); }} />;
 }

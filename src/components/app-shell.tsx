@@ -29,6 +29,9 @@ import {
 
 import { Toaster } from "@/components/ui/sonner";
 import { isApiConfigured } from "@/services/api";
+import { useMarket } from "@/hooks/use-market";
+import { marketLabel, type Market } from "@/services/market";
+import { useQueryClient } from "@tanstack/react-query";
 
 const navGroups = [
   {
@@ -70,6 +73,13 @@ const allItems = navGroups.flatMap((group) => group.items);
 
 export function AppShell({ children }: { children: ReactNode }) {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const [market, setMarket] = useMarket();
+  const switchMarket = (m: Market) => {
+    if (m === market) return;
+    setMarket(m);
+    void queryClient.invalidateQueries();
+  };
   const pathname = useRouterState({ select: (router) => router.location.pathname });
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -107,7 +117,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 
         <div className="dt-workspace-picker">
           <span className="dt-workspace-avatar">A</span>
-          <span className="dt-workspace-copy"><strong>Personal workspace</strong><small>US EQUITIES</small></span>
+          <span className="dt-workspace-copy"><strong>Personal workspace</strong><small>{marketLabel(market)}</small></span>
           <ChevronRight className="dt-workspace-chevron" size={15} />
         </div>
 
@@ -164,6 +174,10 @@ export function AppShell({ children }: { children: ReactNode }) {
               <input aria-label="Search a stock symbol" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search symbol…" />
               <kbd>⌘ K</kbd>
             </form>
+            <div className="dt-market-switch" role="group" aria-label="Market">
+              <button type="button" className={market === "us" ? "active" : ""} aria-pressed={market === "us"} onClick={() => switchMarket("us")}>US</button>
+              <button type="button" className={market === "in" ? "active" : ""} aria-pressed={market === "in"} onClick={() => switchMarket("in")}>India</button>
+            </div>
             <div className={`dt-connection-chip${apiReady ? " is-connected" : ""}`}>
               <span className="dt-status-dot" />
               {apiReady ? "API configured" : "Demo mode"}

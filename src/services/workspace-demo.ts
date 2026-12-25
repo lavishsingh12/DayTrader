@@ -344,6 +344,7 @@ export function filterHistory(rows: DemoHistoryRecord[], filters: HistoryFilters
 // ---------------------------------------------------------------------------
 
 export const supportedTimezones = [
+  { value: "Asia/Kolkata", label: "India Time (IST · Asia/Kolkata)" },
   { value: "America/New_York", label: "Eastern Time (ET · America/New_York)" },
   { value: "America/Chicago", label: "Central Time (CT · America/Chicago)" },
   { value: "America/Denver", label: "Mountain Time (MT · America/Denver)" },
@@ -352,6 +353,7 @@ export const supportedTimezones = [
 ] as const;
 
 export interface DemoSettings {
+  market?: string;
   apiBaseUrl: string;
   accountSize: string;
   maxLossPerTrade: string;
@@ -369,6 +371,7 @@ export interface SettingsFieldErrors {
 }
 
 export const settingsDefaults: DemoSettings = {
+  market: "us",
   apiBaseUrl: "",
   accountSize: "25000",
   maxLossPerTrade: "100",
