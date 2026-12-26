@@ -22,6 +22,8 @@ import {
   ShieldCheck,
   Target,
   FileText,
+  Github,
+  Linkedin,
   Wallet,
   X,
   type LucideIcon,
@@ -156,6 +158,10 @@ export function AppShell({ children }: { children: ReactNode }) {
             <div><strong>{apiReady ? "API configured" : "Backend not connected"}</strong><small>{apiReady ? "Check connection in settings" : "Demo data only"}</small></div>
           </div>
           <div className="dt-sidebar-footnote">ANALYSIS ONLY <span>•</span> NO LIVE TRADING</div>
+          <div className="dt-social-links">
+            <a href="https://github.com/lavishsingh12/DayTrader" target="_blank" rel="noopener noreferrer" aria-label="DayTrader GitHub repository" title="GitHub repository"><Github size={16} strokeWidth={1.8} /><span>GitHub</span></a>
+            <a href="https://www.linkedin.com/in/lavishsingh12" target="_blank" rel="noopener noreferrer" aria-label="Lavish Singh on LinkedIn" title="LinkedIn profile"><Linkedin size={16} strokeWidth={1.8} /><span>LinkedIn</span></a>
+          </div>
         </div>
       </aside>
 
@@ -187,7 +193,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         </header>
 
         <main className="dt-main-content" id="main-content">{children}</main>
-        <footer className="dt-footer"><span>© 2026 DayTrader</span><span>Research tools for disciplined decision-making</span><span><span className="dt-status-dot" /> Analysis only · No order execution</span></footer>
+        <footer className="dt-footer"><span>© 2026 DayTrader</span><span className="dt-footer-social"><a href="https://github.com/lavishsingh12/DayTrader" target="_blank" rel="noopener noreferrer" aria-label="DayTrader GitHub repository" title="GitHub repository"><Github size={14} strokeWidth={1.8} /></a><a href="https://www.linkedin.com/in/lavishsingh12" target="_blank" rel="noopener noreferrer" aria-label="Lavish Singh on LinkedIn" title="LinkedIn profile"><Linkedin size={14} strokeWidth={1.8} /></a></span><span>Research tools for disciplined decision-making</span><span><span className="dt-status-dot" /> Analysis only · No order execution</span></footer>
       </div>
       <Toaster position="bottom-right" closeButton />
     </div>
